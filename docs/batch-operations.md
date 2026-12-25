@@ -16,6 +16,12 @@ This is the design rationale for stage receipts, explicit retry scope and separa
 
 [`src/mlops_platform/batch.py`](../src/mlops_platform/batch.py) executes a client-supplied JSON stage declaration through Prefect. `project_id` is a validated identifier, not a catalog lookup or authorization grant. `flow_name` belongs to the client; if omitted it defaults to the project ID. Existing clients can supply their existing flow name explicitly. Each container stage has an immutable image, argument vector, read-only data mount, bounded CPU/memory, deadline and uniquely named container. On timeout or interruption the runner tries to remove only that stage's container. The host runner needs Docker privileges; server containers do not receive its socket.
 
+Use lists of non-empty strings for `input_files`, `outputs` and `command`. Put each argument in its own string, even if it contains spaces. Links may point to regular files within the same data or output directory.
+
+CPU and memory limits apply per run. The container has no extra swap allowance. Runs in different output directories share no host-wide limit. Run one large batch at a time on each host.
+
+Each container attempt gets the full `timeout_seconds`. Allow up to `(retries + 1) × (timeout_seconds + 30 s) + retries × 1 s` for commands, removal and retry delays, plus hashing. If removal fails, checking whether the container is gone can take another 30 seconds per attempt.
+
 ```bash
 # Supply the approved Prefect URL/auth and, if needed, MLflow client environment.
 uv run python scripts/run_batch.py \
@@ -36,30 +42,33 @@ The private `.batch-ops/` directory on the host holds these files.
 
 | Artifact | Operator use |
 |---|---|
-| `manifest.json` | Frozen configuration, exact image and input-file hashes |
-| `<stage>.json` | Container name where applicable, stage attempt, state, duration, output hashes and flow-run ID |
-| `<stage>-attempt-<n>.log` | Private stdout/stderr for the exact failed container attempt |
+| `manifest.json` | Original configuration, exact image and input-file hashes |
+| `<stage>.json` | Container name where applicable, attempt, state, duration, log size in bytes, output hashes and flow-run ID |
+| `<stage>-attempt-<n>.log` | Private stdout and stderr for each container attempt. Logs have no size cap. |
 | `events.jsonl` | Stage starts, failures, completions, reuse and cleanup warnings |
 | `status.json` | Latest workflow state and Prefect run ID |
-| `incident.json` | Failed stage, responsible operator and recovery instruction; resolution preserves the original incident |
+| `incident.json` | Latest failure and the first run that resolved it |
+| `incident-<flow-run-id>.json` | Earlier incident saved when the next failure occurred |
 
 These files are operator diagnostics, not public data artifacts. Logs can contain model/library messages; inspect them before sharing. They are not shipped with portfolio releases.
 
 ## Gates, retry and recovery
 
-A quality gate reads declared numeric metrics and records observed values and policy thresholds. Nonfinite values and rejected thresholds fail the task and block downstream candidate-publication stages. This is an explicit research acceptance policy; its threshold is not evidence of generalization or production suitability. Rejected experiments can still be retained for analysis; candidate delivery is the gated action.
+Each gate check needs a file `path`, a `metric` name and at least one finite numeric threshold (`min` or `max`). Gates reject `timeout_seconds`. A gate records observed values and fails if its files change during evaluation. Nonfinite values and rejected thresholds fail the task and block downstream candidate-publication stages. This is an explicit research acceptance policy; its threshold is not evidence of generalization or production suitability. Rejected experiments can still be retained for analysis; candidate delivery is the gated action.
 
-The runner never automatically retries model fitting or candidate publication. Other read-only stages may request one or two retries. A local read-only mount is a guardrail, not proof that an arbitrary command has no remote side effects; the declaration requires operator review. Current project tracking commands are not declared read-only. Their explicit import recovery is documented in the solution repositories.
+The runner never automatically retries model fitting or candidate publication. Use a boolean for `read_only`. Other read-only stages may request one or two retries. Publishing stages must declare outputs and cannot request retries. Before publication the runner verifies all earlier artifact hashes. A local read-only mount is a guardrail, not proof that an arbitrary command has no remote side effects; the declaration requires operator review. Current project tracking commands are not declared read-only. Their explicit import recovery is documented in the solution repositories.
 
 Before any stage starts on a rerun, the runner checks Docker for containers recorded in unfinished or failed attempts. It also checks completed attempts with a `container_cleanup_failed` warning. This event names the container and leaves the command result unchanged. If Docker still lists the container or the check fails, the runner stops. Inspect the named container and let it finish or stop it safely. The rerun never kills it.
 
 If a `publishes_candidate` receipt says `running` or `failed`, check the tracker first. The candidate may already exist. Only if another attempt is safe, add `--confirm-republish publish-candidate` to the command above, using the exact stage name. Repeat the option for each uncertain publication. Confirmation leaves the frozen configuration unchanged.
 
-Publishing commands receive `MLOPS_PUBLICATION_KEY`. Clients can use it to detect duplicates. The key hashes the resolved output directory, frozen manifest and stage. It stays the same on retry and changes in a new output directory.
+Publishing commands receive `MLOPS_PUBLICATION_KEY`. Clients can use it to detect duplicates. The key hashes the resolved output directory, original manifest and original stage declaration. It stays the same on retry and changes in a new output directory.
 
-To recover from an external dependency failure, stop the previous producer, repair the dependency and rerun the identical configuration against the same output directory. Successful stages are reused only if all declared artifact hashes still match. The input, image, configuration and command identities must also match. A gate fingerprints its metric files, so editing a completed evaluation to pass a gate is rejected. Stages without declared artifact outputs run again; live dependency readiness is not treated as a permanent cached fact.
+Stop the previous producer, repair the fault and rerun against the same output directory. You can change container deadlines on resume. Any other configuration change, including an image or command change, needs a new output directory. Changed inputs or completed artifacts also need a new directory.
 
-A changed input/configuration/image or altered completed artifact requires a new output directory. An interrupted training stage may leave partial scientific output; operator recovery must deal with that explicitly. This is stage-level continuation, not automatic model-training checkpoint resumption. A local lock prevents concurrent runners using the same output directory; it is not a distributed lease across hosts.
+The runner hashes inputs at startup and before each container starts. It reuses completed stages when their declared artifact hashes still match. Stages without artifacts, such as readiness checks, run again.
+
+Inspect partial training output before resuming an interrupted run. The runner restarts the stage. It does not restore model checkpoints. A local lock prevents concurrent runners from using the same output directory on one host.
 
 ## Reproduce the fault drill
 
