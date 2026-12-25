@@ -117,13 +117,15 @@ def main():
         action="store_true",
         help="Refresh the visible table from the retained reference receipt",
     )
-    parser.add_argument("--kind", choices=["solution", "infrastructure"], default="solution")
+    parser.add_argument("--kind", choices=["solution", "infrastructure"], default="infrastructure")
     parser.add_argument(
         "--check-github",
         action="store_true",
         help="Compare the reviewed public profile with live GitHub metadata (requires gh)",
     )
     args = parser.parse_args()
+    if args.kind == "infrastructure" and (args.check_github or args.write):
+        parser.error("--check-github and --write require --kind solution")
     standard = ROOT / "docs/portfolio-standard.md"
     if hashlib.sha256(standard.read_bytes()).hexdigest() != STANDARD_SHA256:
         raise ValueError("Portfolio standard changed without its versioned acceptance update")

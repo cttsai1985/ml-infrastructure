@@ -1,6 +1,7 @@
 import importlib.util
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -174,7 +175,9 @@ def test_project_network(tmp_path):
     example = load_script("project_flow_example", ROOT / "examples/project_flow.py")
     output = tmp_path / "output"
     output.mkdir()
-    args = ("iceberg", "sha256:" + "a" * 64, ["train"], tmp_path, output)
+    data = tmp_path / "data"
+    data.mkdir()
+    args = ("iceberg", "sha256:" + "a" * 64, ["train"], data, output)
     for network in ["none", "mlops-platform_clients", "kaggle-quant-collections_ui"]:
         command = example.docker_command(*args, network, "id")
         assert command[command.index("--network") + 1] == network
@@ -204,3 +207,80 @@ def test_mlflow_scratch_is_emptied(tmp_path):
     entrypoint.clear_scratch(scratch)
     assert not list(scratch.iterdir())
     assert (outside / "keep").exists()
+
+
+def test_project_memory_swap(tmp_path):
+    example = load_script("project_flow_example", ROOT / "examples/project_flow.py")
+    data, output = tmp_path / "data", tmp_path / "output"
+    data.mkdir()
+    output.mkdir()
+    args = example.docker_command(
+        "iceberg", "sha256:" + "a" * 64, ["train"], data, output, "none", "id"
+    )
+    assert args[args.index("--memory-swap") + 1] == args[args.index("--memory") + 1]
+
+
+def test_project_command_vector(tmp_path):
+    example = load_script("project_flow_example", ROOT / "examples/project_flow.py")
+    data, output = tmp_path / "data", tmp_path / "output"
+    data.mkdir()
+    output.mkdir()
+    image = "sha256:" + "a" * 64
+    with pytest.raises(ValueError, match="command"):
+        example.docker_command("iceberg", image, "train", data, output, "none", "id")
+    args = example.docker_command("iceberg", image, ["a b"], data, output, "none", "id")
+    assert args[-1] == "a b"
+
+
+@pytest.mark.parametrize(("data", "output"), [(".", "."), ("child", "."), (".", "child")])
+def test_project_overlapping_mounts(tmp_path, data, output):
+    example = load_script("project_flow_example", ROOT / "examples/project_flow.py")
+    (tmp_path / "child").mkdir()
+    with pytest.raises(ValueError, match="separate"):
+        example.docker_command(
+            "iceberg",
+            "sha256:" + "a" * 64,
+            ["train"],
+            tmp_path / data,
+            tmp_path / output,
+            "none",
+            "id",
+        )
+
+
+def test_project_timeout_cleanup(tmp_path, monkeypatch):
+    example = load_script("project_flow_example", ROOT / "examples/project_flow.py")
+    data, output = tmp_path / "data", tmp_path / "output"
+    data.mkdir()
+    output.mkdir()
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append((args, kwargs))
+        if args[1] == "run":
+            raise subprocess.TimeoutExpired(args, 7)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    args = ("iceberg", "sha256:" + "a" * 64, ["train"], data, output, "none")
+    with pytest.raises(subprocess.TimeoutExpired):
+        example.run_container.fn(*args, timeout_seconds=7)
+    command, options = calls[0]
+    assert options["timeout"] == 7
+    name = command[command.index("--name") + 1]
+    assert name.startswith("mlops-project-")
+    assert calls[1][0] == ["docker", "rm", "-f", name]
+    for timeout in [0, 86401]:
+        with pytest.raises(ValueError):
+            example.run_container.fn(*args, timeout_seconds=timeout)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("option", [None, "--check-github", "--write"])
+def test_portfolio_infrastructure_cli(option):
+    args = [] if option is None else ["--kind", "infrastructure", option]
+    result = subprocess.run(
+        [sys.executable, ROOT / "scripts/check_portfolio.py", *args], capture_output=True, text=True
+    )
+    assert result.returncode == (0 if option is None else 2), result.stderr
+    if option:
+        assert "usage:" in result.stderr
