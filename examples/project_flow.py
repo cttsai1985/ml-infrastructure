@@ -29,6 +29,12 @@ def docker_command(project_id, image, command, data, output, network, flow_id):
         raise ValueError("Use separate existing data and output directories")
     if any("," in str(path) for path in [data, output]):
         raise ValueError("Docker mount paths must not contain commas")
+    if (
+        not isinstance(network, str)
+        or network == "host"
+        or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", network)
+    ):
+        raise ValueError("Use none or a named Docker network other than host")
     args = [
         "docker",
         "run",

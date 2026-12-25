@@ -79,13 +79,25 @@ def validate_config(config):
         raise ValueError("Specify the operator and input files")
     if not re.fullmatch(r"(?:[a-z0-9][a-z0-9._/:-]*@sha256:|sha256:)[0-9a-f]{64}", config["image"]):
         raise ValueError("Pin the Docker image by immutable digest")
+    network = config.get("network", "none")
+    if (
+        not isinstance(network, str)
+        or network == "host"
+        or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", network)
+    ):
+        raise ValueError("Use none or a named Docker network other than host")
     names = set()
     gated = False
     for stage in config["stages"]:
         name = stage["name"]
         if not re.fullmatch(r"[a-z][a-z0-9-]*", name) or name in names:
             raise ValueError("Stage names must be unique stable IDs")
+        if name in {"manifest", "status", "incident"}:
+            raise ValueError(f"Stage name {name} is reserved")
         names.add(name)
+        for artifact in stage_artifacts(stage):
+            if Path(os.path.normpath(artifact)).is_relative_to(".batch-ops"):
+                raise ValueError("Stage artifacts cannot use .batch-ops")
         kind = stage.get("kind", "container")
         if kind == "gate":
             if stage.get("retries", 0):
@@ -148,8 +160,21 @@ def gate(output, checks):
     return results
 
 
-def container(stage, config, data, output, state, attempt, workflow_id):
-    name = "mlops-batch-" + uuid.uuid4().hex[:20]
+def container_absent(name):
+    try:
+        result = subprocess.run(
+            ["docker", "ps", "-aq", "--filter", f"name=^{name}$"],
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and result.stdout is not None and not result.stdout.strip()
+
+
+def container(stage, config, data, output, state, attempt, workflow_id, name=None):
+    name = name or "mlops-batch-" + uuid.uuid4().hex[:20]
     log = state / f"{stage['name']}-attempt-{attempt}.log"
     arguments = [
         "docker",
@@ -177,7 +202,13 @@ def container(stage, config, data, output, state, attempt, workflow_id):
         f"type=bind,src={data},dst=/data,readonly",
         "--mount",
         f"type=bind,src={output},dst=/outputs" + (",readonly" if stage.get("read_only") else ""),
+        "--mount",
+        "type=tmpfs,dst=/outputs/.batch-ops",
     ]
+    if stage.get("publishes_candidate"):
+        manifest = json.loads((state / "manifest.json").read_text())
+        key = canonical({"output": str(output.resolve()), "manifest": manifest, "stage": stage})
+        arguments.extend(["--env", f"MLOPS_PUBLICATION_KEY={key}"])
     for key in ["MLFLOW_TRACKING_URI", "MLFLOW_TRACKING_USERNAME", "MLFLOW_TRACKING_PASSWORD"]:
         if key in os.environ and config.get("network", "none") != "none":
             arguments.extend(["--env", key])
@@ -198,8 +229,16 @@ def container(stage, config, data, output, state, attempt, workflow_id):
             raise RuntimeError(f"Container exited {result.returncode}; inspect private stage log")
     finally:
         # Exact uniquely named container only; also cleans up on deadline or cancellation.
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False, timeout=30)
-    return {"private_log": log.name}
+        try:
+            removal = subprocess.run(
+                ["docker", "rm", "-f", name], capture_output=True, check=False, timeout=30
+            )
+        except (OSError, subprocess.SubprocessError):
+            removal = None
+        cleanup_failed = (removal is None or removal.returncode != 0) and not container_absent(name)
+        if cleanup_failed:
+            event(state, "container_cleanup_failed", stage=stage["name"], container=name)
+    return {"private_log": log.name, "container_cleanup_failed": cleanup_failed}
 
 
 @task(persist_result=False)
@@ -235,6 +274,8 @@ def run_stage(stage, config, data, output, state, workflow_id):
         "prefect_flow_run_id": workflow_id,
         "started_at": datetime.now(UTC).isoformat(),
     }
+    if stage.get("kind") != "gate":
+        receipt["container"] = "mlops-batch-" + uuid.uuid4().hex[:20]
     write_json(path, receipt)
     event(
         state,
@@ -248,7 +289,9 @@ def run_stage(stage, config, data, output, state, workflow_id):
         if stage.get("kind") == "gate":
             details = {"checks": gate(output, stage["checks"])}
         else:
-            details = container(stage, config, data, output, state, attempt, workflow_id)
+            details = container(
+                stage, config, data, output, state, attempt, workflow_id, receipt["container"]
+            )
         receipt.update(
             status="completed", outputs=fingerprints(output, stage_artifacts(stage)), **details
         )
@@ -282,7 +325,7 @@ def batch_flow(config, data, output):
         for stage in config["stages"]:
             result = run_stage.with_options(
                 name=stage["name"],
-                retries=stage.get("retries", 0),
+                retries=0 if stage.get("publishes_candidate") else stage.get("retries", 0),
                 retry_delay_seconds=1,
             )(stage, config, str(data), str(output), str(state), workflow_id)
             results.append(result)
@@ -318,7 +361,7 @@ def batch_flow(config, data, output):
     return status
 
 
-def execute(config, data, output):
+def execute(config, data, output, confirm_republish=()):
     if not os.environ.get("PREFECT_API_URL"):
         raise ValueError("Set an explicitly approved Prefect API; ephemeral servers are disabled")
     validate_config(config)
@@ -346,6 +389,24 @@ def execute(config, data, output):
                 raise ValueError("Input/config identity changed; use a new output directory")
         else:
             write_json(manifest, identity)
+        for stage in config["stages"]:
+            path = state / f"{stage['name']}.json"
+            if not path.exists():
+                continue
+            previous = json.loads(path.read_text())
+            name = previous.get("container")
+            status = previous.get("status")
+            if name and (status != "completed" or previous.get("container_cleanup_failed")):
+                if not container_absent(name):
+                    raise RuntimeError(f"Cannot confirm container {name} is gone")
+            if (
+                stage.get("publishes_candidate")
+                and status in ("running", "failed")
+                and stage["name"] not in confirm_republish
+            ):
+                raise ValueError(
+                    f"Check the tracker first. To retry use --confirm-republish {stage['name']}"
+                )
         settings = {
             PREFECT_API_URL: os.environ["PREFECT_API_URL"],
             PREFECT_SERVER_ALLOW_EPHEMERAL_MODE: False,
