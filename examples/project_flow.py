@@ -10,6 +10,7 @@ import json
 import os
 import re
 import subprocess
+import uuid
 from pathlib import Path
 
 from prefect import flow, task
@@ -18,14 +19,25 @@ from prefect.runtime import flow_run
 from mlops_platform.registry import validate_project_id
 
 
-def docker_command(project_id, image, command, data, output, network, flow_id):
+def docker_command(project_id, image, command, data, output, network, flow_id, timeout_seconds=600):
+    if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 86400:
+        raise ValueError("Use a timeout from 1 to 86400 seconds")
     validate_project_id(project_id)
     if not re.fullmatch(r"(?:[a-z0-9][a-z0-9._/:-]*@sha256:|sha256:)[0-9a-f]{64}", image):
         raise ValueError("Use an immutable Docker image digest")
-    if not command or any(not isinstance(part, str) or not part for part in command):
+    if (
+        not isinstance(command, list)
+        or not command
+        or any(not isinstance(part, str) or not part for part in command)
+    ):
         raise ValueError("Provide a nonempty command argument vector")
     data, output = Path(data).resolve(), Path(output).resolve()
-    if not data.is_dir() or not output.is_dir() or data == output:
+    if (
+        not data.is_dir()
+        or not output.is_dir()
+        or data.is_relative_to(output)
+        or output.is_relative_to(data)
+    ):
         raise ValueError("Use separate existing data and output directories")
     if any("," in str(path) for path in [data, output]):
         raise ValueError("Docker mount paths must not contain commas")
@@ -39,9 +51,13 @@ def docker_command(project_id, image, command, data, output, network, flow_id):
         "docker",
         "run",
         "--rm",
+        "--name",
+        f"mlops-project-{uuid.uuid4().hex}",
         "--cpus",
         "2",
         "--memory",
+        "4g",
+        "--memory-swap",
         "4g",
         "--pids-limit",
         "256",
@@ -71,10 +87,16 @@ def docker_command(project_id, image, command, data, output, network, flow_id):
 
 
 @task(name="run-project-container", persist_result=False)
-def run_container(project_id, image, command, data, output, network):
-    args = docker_command(project_id, image, command, data, output, network, flow_run.id)
+def run_container(project_id, image, command, data, output, network, timeout_seconds=600):
+    args = docker_command(
+        project_id, image, command, data, output, network, flow_run.id, timeout_seconds
+    )
     # A failed training CLI raises CalledProcessError and fails the Prefect task/flow.
-    subprocess.run(args, check=True)
+    name = args[args.index("--name") + 1]
+    try:
+        subprocess.run(args, check=True, timeout=timeout_seconds)
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False, timeout=30)
     receipt = {
         "project_id": project_id,
         "image": image,
@@ -87,8 +109,8 @@ def run_container(project_id, image, command, data, output, network):
 
 
 @flow(name="project-container", persist_result=False)
-def project_flow(project_id, image, command, data, output, network="none"):
-    return run_container(project_id, image, command, data, output, network)
+def project_flow(project_id, image, command, data, output, network="none", timeout_seconds=600):
+    return run_container(project_id, image, command, data, output, network, timeout_seconds)
 
 
 def main():
@@ -98,6 +120,7 @@ def main():
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--network", default="none")
+    parser.add_argument("--timeout-seconds", type=int, default=600)
     parser.add_argument("--serve", action="store_true")
     parser.add_argument("--flow-name", required=True, help="Client-owned Prefect flow name")
     parser.add_argument("--deployment", help="Client-owned deployment name; required with --serve")
@@ -112,6 +135,7 @@ def main():
         "data": str(args.data.resolve()),
         "output": str(args.output.resolve()),
         "network": args.network,
+        "timeout_seconds": args.timeout_seconds,
     }
     if values["command"] and values["command"][0] == "--":
         values["command"] = values["command"][1:]

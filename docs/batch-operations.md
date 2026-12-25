@@ -63,7 +63,7 @@ A changed input/configuration/image or altered completed artifact requires a new
 
 ## Reproduce the fault drill
 
-The following command creates a uniquely named temporary reference stack, runs the real saved-model batch and removes only that test deployment and its volumes. It requires a completed modern Iceberg run, authorized raw inputs and the locally built Iceberg image. It does not touch the adopted shared tracker or separately managed production Prefect.
+The following command creates a uniquely named temporary reference stack, runs the real saved-model batch and removes that test deployment and its volumes. It requires a completed modern Iceberg run, authorized raw inputs and the locally built Iceberg image. It does not touch the adopted shared tracker or separately managed production Prefect.
 
 ```bash
 uv run python scripts/verify_saved_model_batch.py \
@@ -72,6 +72,8 @@ uv run python scripts/verify_saved_model_batch.py \
   --image iceberg-lab:0.1 \
   --receipt .local/batch-verification.json
 ```
+
+The drill attempts teardown on failure, SIGTERM or SIGHUP. It writes the receipt only after it removes the dependency container and the test stack. It then deletes both model copies and the downloaded checkpoint. If verification or teardown fails, the copies stay in the test project's receipts directory for diagnosis.
 
 The drill checks four paths:
 
