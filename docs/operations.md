@@ -19,7 +19,7 @@ Prefect runs one server with its background services and an in-process messaging
 
 MLflow stores tracking and authentication tables in its own PostgreSQL database; Prefect uses a separate database and role. [MLflow authentication documentation](https://mlflow.org/docs/latest/self-hosting/security/basic-http-auth/) describes the supported auth configuration. Both applications use generated credentials; [Prefect basic authentication](https://docs.prefect.io/v3/advanced/security-settings) is configured through runtime settings.
 
-The MLflow process alone holds bucket-scoped S3 credentials. Its artifact proxy separates clients from physical storage. SeaweedFS runs master, volume, filer and S3 gateway together, with explicit persistent filer metadata. Its single-host data volume is not replicated. The configured maximum of 16 volumes at 256 MiB is intentionally small; monitor capacity and plan growth before storing large experiment histories. See [SeaweedFS S3](https://github.com/seaweedfs/seaweedfs/wiki/Amazon-S3-API).
+The MLflow process alone holds bucket-scoped S3 credentials. Its artifact proxy separates clients from physical storage. The proxy buffers each upload and download in the `mlflow_scratch` volume, which the server empties at startup. Keep free disk space for the largest artifact times the number of simultaneous transfers. That volume needs no backup. SeaweedFS runs master, volume, filer and S3 gateway together, with explicit persistent filer metadata. Its single-host data volume is not replicated. The configured maximum of 16 volumes at 256 MiB is intentionally small; monitor capacity and plan growth before storing large experiment histories. See [SeaweedFS S3](https://github.com/seaweedfs/seaweedfs/wiki/Amazon-S3-API).
 
 ## Secrets and access
 
@@ -48,9 +48,11 @@ PY
 
 ## Moving a checkout
 
-Move the checkout with its state directory. Existing containers keep their old bind mounts. From the new checkout, run `./infra stop` followed by `./infra deploy` to recreate them with the current paths. For a named deployment, pass the same `--state` path to both commands. The data volumes stay in place.
+Move the checkout with its state directory. Existing containers keep their old bind mounts. From the new checkout, run `./infra stop` followed by `./infra deploy` to recreate them with the current paths. If you run the optional worker, add `--worker` to both commands. For a named deployment, pass the same `--state` path to both commands. The data volumes stay in place.
 
 ## Backup and restoration
+
+Keep backups under `.local/backups/`. The launcher ignores that directory when checking for duplicate projects and client networks.
 
 Backups must cover **both metadata and object bytes**, plus a protected copy of the matching runtime secrets. Copying only PostgreSQL loses models; copying only SeaweedFS loses run/model/workflow associations.
 
@@ -68,13 +70,13 @@ umask 077
 platform_backup="$PWD/.local/backups/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$platform_backup"
 # Quiesce project runners first. Stop API writers before taking consistent backups.
-dc stop worker mlflow prefect
+dc --profile worker stop worker mlflow prefect
 dc exec -T postgres pg_dump -U platform -Fc mlflow > "$platform_backup/mlflow.dump"
 dc exec -T postgres pg_dump -U platform -Fc prefect > "$platform_backup/prefect.dump"
 dc stop seaweed
 ```
 
-While SeaweedFS is stopped, archive the entire `${platform_project}_seaweed_data` volume through a temporary read-only volume mount, including filer metadata and master/volume data. Store that archive with both SQL dumps, a checksum manifest, the Git revision, image digests, and an encrypted copy of the state secrets. Restart the named stack with `./infra up --state "$platform_state"` after the snapshot. Treat SQL dumps as sensitive because they contain application identity and run metadata.
+While SeaweedFS is stopped, archive the entire `${platform_project}_seaweed_data` volume through a temporary read-only volume mount, including filer metadata and master/volume data. Store that archive with both SQL dumps, a checksum manifest, the Git revision, image digests, and an encrypted copy of the state secrets. Restart the named stack with `./infra up --state "$platform_state"` after the snapshot. Add `--worker` if the worker was running. Treat SQL dumps as sensitive because they contain application identity and run metadata.
 
 Restore into a **new isolated project** first. Recreate the declared database roles using matching saved secrets, restore both databases with `pg_restore`, and restore the complete SeaweedFS archive into that new project's empty storage volume. Start services with the pinned pre-backup versions. Retrieve a known run/model artifact and verify its recorded hash; query known Prefect flow/task records. Only after that drill should a production recovery procedure be considered validated. This release verifies container recreation/persistence, not a full backup-archive restore drill.
 
@@ -82,10 +84,11 @@ Restore into a **new isolated project** first. Recreate the declared database ro
 
 Change versions in a PR, regenerate the lock, run unit/config checks and the isolated integration test, then test upgrades against restored copies of real metadata. Database migrations can make a simple image rollback insufficient; rollback means restoring the compatible metadata/object snapshot and previous version pins. Existing deployed Prefect 3.8.1 is not upgraded by this repository's 3.9.2 reference.
 
-Use `./infra status` to inspect the selected portable deployment. Inspect only that project's Compose logs when diagnosing it. Smoke failures retain private diagnostics under their `.local/mlops-platform-smoke-*/failure.log` before cleanup; the command exits nonzero. A deliberate failed fixture flow in a successful smoke is expected.
+Use `./infra status` to inspect the selected portable deployment. Inspect only that project's Compose logs when diagnosing it. A failed smoke run exits nonzero. When log capture succeeds, it saves private diagnostics in `.local/mlops-platform-smoke-*/failure.log`. If cleanup fails, check the project name and run the printed cleanup command. A deliberate failed fixture flow in a successful smoke is expected.
 
 | Symptom | First check |
 |---|---|
+| PostgreSQL stays unhealthy | Check TCP access and confirm that both the `mlflow` and `prefect` databases exist |
 | Project cannot reach MLflow | Host versus container endpoint and membership of the approved client network |
 | API returns 401/403 | Application credential files and client variables; unset a stale `PREFECT_API_KEY` for self-hosted Prefect |
 | Artifact upload fails | MLflow logs, SeaweedFS health/capacity, bucket-scoped permissions; clients should not bypass the proxy |

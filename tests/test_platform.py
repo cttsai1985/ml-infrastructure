@@ -1,5 +1,6 @@
 import importlib.util
 import stat
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -95,9 +96,54 @@ def test_compose_network_storage_and_resource_boundaries():
         assert all(port.startswith("127.0.0.1:") for port in service.get("ports", []))
         assert all("docker.sock" not in volume for volume in service.get("volumes", []))
         assert "latest" not in service["image"]
-    assert sum(float(service["cpus"]) for service in services.values()) <= 4
-    assert sum(int(service["mem_limit"].removesuffix("m")) for service in services.values()) <= 8192
+    core = [services[name] for name in ["postgres", "seaweed", "mlflow", "prefect"]]
+    for group, cpus, memory in [(services.values(), 4.0, 5888), (core, 3.0, 4352)]:
+        assert sum(float(service["cpus"]) for service in group) == cpus
+        assert sum(int(service["mem_limit"].removesuffix("m")) for service in group) == memory
     assert all(not volume.get("external") for volume in config["volumes"].values())
+
+
+def test_compose_wait_covers_health_chain():
+    services = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]
+    manage = load_script("platform_manage", ROOT / "scripts/manage.py")
+
+    def startup(name):
+        service = services[name]
+        check = service.get("healthcheck", {})
+        delay = int(check.get("start_period", "0s")[:-1])
+        delay += int(check.get("interval", "0s")[:-1]) * check.get("retries", 0)
+        return delay + max((startup(dep) for dep in service.get("depends_on", {})), default=0)
+
+    assert max(map(startup, services)) <= manage.WAIT_SECONDS
+
+
+def test_compose_swap():
+    for service in yaml.safe_load((ROOT / "compose.yaml").read_text())["services"].values():
+        assert service["memswap_limit"] == service["mem_limit"]
+
+
+def test_compose_log_rotation():
+    for service in yaml.safe_load((ROOT / "compose.yaml").read_text())["services"].values():
+        assert service["logging"] == {
+            "driver": "json-file",
+            "options": {"max-size": "10m", "max-file": "3"},
+        }
+
+
+def test_compose_postgres_health():
+    services = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]
+    probe = " ".join(services["postgres"]["healthcheck"]["test"])
+    for part in ["psql", "127.0.0.1", "pg_database", "mlflow", "prefect", "grep -qx 2"]:
+        assert part in probe
+
+
+@pytest.mark.parametrize("code, healthy", [("000", False), ("403", True), ("503", False)])
+def test_compose_seaweed_health(code, healthy):
+    services = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]
+    test = services["seaweed"]["healthcheck"]["test"]
+    command = test[1].replace("$$", "$") if test[0] == "CMD-SHELL" else " ".join(test[1:])
+    result = subprocess.run(["sh", "-c", f"curl() {{ echo {code}; }}; {command}"])
+    assert (result.returncode == 0) is healthy
 
 
 def test_project_runner_uses_argument_vector_and_no_secret_values(tmp_path, monkeypatch):
@@ -135,3 +181,26 @@ def test_project_network(tmp_path):
     for network in ["host", "container:x", None, "-bad", ""]:
         with pytest.raises(ValueError, match="network"):
             example.docker_command(*args, network, "id")
+
+
+def test_mlflow_buffers_artifacts_on_disk():
+    mlflow = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]["mlflow"]
+    scratch = mlflow["environment"]["TMPDIR"]
+    assert f"mlflow_scratch:{scratch}" in mlflow["volumes"]
+    assert not any(entry.startswith(scratch) for entry in mlflow["tmpfs"])
+
+
+def test_mlflow_scratch_is_emptied(tmp_path):
+    spec = importlib.util.spec_from_file_location("entrypoint", ROOT / "docker/entrypoint.py")
+    entrypoint = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(entrypoint)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").write_text("x")
+    scratch = tmp_path / "scratch"
+    (scratch / "partial").mkdir(parents=True)
+    (scratch / "partial/model.bin").write_text("x")
+    (scratch / "link").symlink_to(outside)
+    entrypoint.clear_scratch(scratch)
+    assert not list(scratch.iterdir())
+    assert (outside / "keep").exists()

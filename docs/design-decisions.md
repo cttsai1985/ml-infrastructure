@@ -17,6 +17,8 @@ This separation prevents a model dependency upgrade from changing the tracking o
 | SeaweedFS: 16 volumes with a 256 MiB target volume-size limit | Small initial storage footprint | Artifact ingest rate × retention, metadata growth, practical allocation behavior, backup space and free-space alert thresholds |
 | Per-model serving resources | No universal default inferred from infrastructure limits | Model-load/worker memory, representative p95/p99 latency, sustained throughput, queueing, timeout and recovery tests |
 
+Each Compose service sets its memory plus swap limit to its memory limit. Docker rotates each container’s logs at 10 MiB and keeps up to three files.
+
 These are limits, not reservations, measured minimum requirements or demonstrated capacity. Their sums omit operating-system overhead, Docker builds, external jobs, online model runtimes, monitoring and backups. The storage setting is a nominal approximately 4 GiB budget before operational overhead; it is not an appropriate unexplained production storage allocation. A deployment configuration must account for those costs and retain headroom.
 
 Do not increase every limit uniformly. Measure the limiting service and the required workload, record the chosen configuration and rerun acceptance checks. Worker count can multiply model memory. No numeric availability, latency, capacity or recovery promise is invented by this repository.
@@ -35,7 +37,7 @@ The launcher needs no platform Python SDKs. Development, workflow execution and 
 
 New state uses a random ownership ID so rotating the Flask signing key leaves resource labels unchanged. After a move, the CLI supplies the current secret and receipt paths to Compose. See [operations](operations.md) for the steps to migrate older state or recreate containers after a move.
 
-`deploy`, `up` and `stop` share a per-project lock across checkouts. The lock lives under `XDG_RUNTIME_DIR` or, if unset, in `~/.local/state/mlops-platform`. Run these commands as the same Unix user with the same runtime directory. Other users on the same Docker host need separate project names.
+`init`, `deploy`, `up` and `stop` share a per-project lock across checkouts. The lock lives under `XDG_RUNTIME_DIR` or, if unset, in `~/.local/state/mlops-platform`. Run these commands as the same Unix user with the same runtime directory. Other users on the same Docker host need separate project names.
 
 A dedicated host with Compose, managed state services, or multiple nodes can each satisfy an appropriate service target. Hosting, supervision, failure domains, capacity and recovery obligations select the topology. The current CLI does not turn a checkout into an approved production target.
 
