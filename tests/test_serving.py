@@ -1,5 +1,6 @@
 """Canary integrity, numerical acceptance, and owned-process cleanup guarantees."""
 
+import io
 import json
 import os
 import signal
@@ -9,6 +10,7 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -304,3 +306,102 @@ def test_foreign_listener_receives_no_predictions(tmp_path, monkeypatch):
     receipt = json.loads((args[-1] / "receipt.json").read_text())
     assert receipt["status"] == "failed"
     assert receipt["listener_ownership_checked"] is False
+
+
+def test_validation_timeout(tmp_path, monkeypatch):
+    args = model_files(tmp_path)
+    for invalid in (0, float("nan")):
+        with pytest.raises(ValueError, match="deadlines"):
+            serving.verify_model(*args, validation_timeout=invalid)
+
+    def run(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(subprocess.TimeoutExpired) as error:
+        serving.verify_model(*args, validation_timeout=7)
+    assert error.value.timeout == 7
+
+
+@pytest.mark.parametrize("status", [200, 500])
+@pytest.mark.parametrize("slow", [True, False])
+def test_response_limits(monkeypatch, status, slow):
+    now = 0
+
+    class Body(io.BytesIO):
+        def read1(self, size):
+            nonlocal now
+            now += 0.3 if slow else 0
+            return super().read1(1 if slow else size)
+
+    def open_response(request, timeout):
+        body = Body(b"12345")
+        if status == 500:
+            raise serving.urllib.error.HTTPError(request.full_url, status, "error", {}, body)
+        body.status = status
+        return body
+
+    monkeypatch.setattr(serving, "MAX_RESPONSE_BYTES", 4, raising=False)
+    monkeypatch.setattr(serving, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(
+        serving.urllib.request, "build_opener", lambda *a: SimpleNamespace(open=open_response)
+    )
+    with pytest.raises(TimeoutError if slow else ValueError):
+        serving.request_json("http://127.0.0.1/ping", timeout=0.5)
+    if slow:
+        assert now == 0.6
+
+
+def test_late_readiness_stops_server(tmp_path, monkeypatch):
+    args = model_files(tmp_path)
+    now = 0
+    process = SimpleNamespace(pid=123, poll=lambda: None)
+    cleaned = []
+
+    def request(endpoint, payload=None, **kwargs):
+        nonlocal now
+        now = 2
+        if payload is not None:
+            return (
+                (400, b"")
+                if "invalid_canary_envelope" in payload
+                else (200, b'{"predictions":[{"score":4}]}')
+            )
+        return 200, b""
+
+    metadata = {"python": "3.12", "mlflow": "stub", "packages": []}
+    monkeypatch.setattr(serving, "runtime_json", lambda *a: metadata)
+    reservation = MagicMock()
+    reservation.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 1234)
+    monkeypatch.setattr(socket, "socket", reservation)
+    monkeypatch.setattr(serving, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: process)
+    monkeypatch.setattr(serving, "request_json", request)
+    monkeypatch.setattr(serving, "check_listener_ownership", lambda *a: False)
+    monkeypatch.setattr(serving, "stop_server", lambda proc, port: cleaned.append(proc))
+    with pytest.raises(TimeoutError, match="readiness"):
+        serving.verify_model(*args, timeout=1)
+    assert cleaned == [process]
+    assert json.loads((args[-1] / "receipt.json").read_text())["failed_phase"] == "startup"
+
+
+def test_response_read_uses_remaining_time(monkeypatch):
+    now = 0
+    transport = SimpleNamespace(timeout=1)
+
+    class Body(io.BytesIO):
+        status = 200
+        fp = SimpleNamespace(raw=SimpleNamespace(_sock=transport))
+
+        def read1(self, size):
+            nonlocal now
+            now += min(0.75, transport.timeout)
+            return super().read1(1)
+
+    transport.settimeout = lambda seconds: setattr(transport, "timeout", seconds)
+    opener = SimpleNamespace(open=lambda request, timeout: Body(b"12"))
+    monkeypatch.setattr(serving.urllib.request, "build_opener", lambda *a: opener)
+    monkeypatch.setattr(serving, "time", SimpleNamespace(monotonic=lambda: now))
+    with pytest.raises(TimeoutError):
+        serving.request_json("http://127.0.0.1/ping", timeout=1)
+    assert now == 1

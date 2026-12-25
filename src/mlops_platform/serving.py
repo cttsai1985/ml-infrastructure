@@ -84,6 +84,9 @@ def compare_predictions(actual, expected, *, atol: float, rtol: float) -> dict:
     return {"numeric_values": count, "maximum_absolute_error": maximum, "atol": atol, "rtol": rtol}
 
 
+MAX_RESPONSE_BYTES = 64 * 1024 * 1024
+
+
 def request_json(endpoint: str, payload=None, *, timeout=10):
     data = None if payload is None else json.dumps(payload, allow_nan=False).encode()
     request = urllib.request.Request(
@@ -91,11 +94,31 @@ def request_json(endpoint: str, payload=None, *, timeout=10):
     )
     # Canary requests stay on loopback regardless of the operator's HTTP proxy settings.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    deadline = time.monotonic() + timeout
     try:
-        with opener.open(request, timeout=timeout) as response:
-            return response.status, response.read()
+        response = opener.open(request, timeout=timeout)
+        status = response.status
     except urllib.error.HTTPError as error:
-        return error.code, error.read()
+        response, status = error, error.code
+    with response:
+        body = bytearray()
+        stream = response.fp if isinstance(response, urllib.error.HTTPError) else response
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Canary response deadline exceeded")
+            # urllib exposes no timeout setter after opening the HTTP response.
+            raw = getattr(getattr(stream, "fp", None), "raw", None)
+            if sock := getattr(raw, "_sock", None):
+                sock.settimeout(remaining)
+            chunk = response.read1(min(65536, MAX_RESPONSE_BYTES + 1 - len(body)))
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Canary response deadline exceeded")
+            if not chunk:
+                return status, bytes(body)
+            body.extend(chunk)
+            if len(body) > MAX_RESPONSE_BYTES:
+                raise ValueError("Canary response exceeds 64 MiB")
 
 
 def port_listening(port: int) -> bool:
@@ -193,14 +216,14 @@ def runtime_environment(python: Path, workspace: Path) -> dict:
     return environment
 
 
-def runtime_json(python: Path, code: str, arguments, environment, cwd: Path):
+def runtime_json(python: Path, code: str, arguments, environment, cwd: Path, timeout=60):
     result = subprocess.run(
         [str(python), "-c", code, *map(str, arguments)],
         env=environment,
         cwd=cwd,
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=timeout,
     )
     if result.returncode:
         descriptor = os.open(
@@ -225,6 +248,7 @@ def verify_model(
     rtol=1e-5,
     timeout=120,
     inference_timeout=60,
+    validation_timeout=60,
     port: int | None = None,
     _signals=None,
 ) -> dict:
@@ -238,7 +262,10 @@ def verify_model(
         raise ValueError("Canary process-group management requires Linux or another POSIX host")
     if any(not math.isfinite(value) or value < 0 for value in [atol, rtol]):
         raise ValueError("Prediction tolerances must be finite and nonnegative")
-    if any(not math.isfinite(value) or value <= 0 for value in [timeout, inference_timeout]):
+    if any(
+        not math.isfinite(value) or value <= 0
+        for value in [timeout, inference_timeout, validation_timeout]
+    ):
         raise ValueError("Canary deadlines must be finite and positive")
     model, request, expected, output = map(
         lambda p: Path(p).absolute(), [model, request, expected, output]
@@ -312,6 +339,7 @@ print(json.dumps({'python': sys.version.split()[0],
             [copied],
             environment,
             workspace,
+            validation_timeout,
         )
         receipt["runtime"] = {key: metadata[key] for key in ["python", "mlflow"]}
         receipt["runtime_packages_sha256"] = hashlib.sha256(
@@ -332,6 +360,7 @@ print(json.dumps({'python': sys.version.split()[0],
                 [copied_expected],
                 environment,
                 workspace,
+                validation_timeout,
             )
             if expected.suffix == ".npy"
             else json.loads(expected_bytes)
@@ -388,14 +417,19 @@ print(json.dumps({'python': sys.version.split()[0],
         while True:
             if process.poll() is not None:
                 raise RuntimeError("MLflow serving exited; inspect the private server.log")
-            try:
-                if request_json(endpoint + "/ping", timeout=1)[0] == 200:
-                    break
-            except (OSError, urllib.error.URLError):
-                pass
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise TimeoutError("Model readiness deadline exceeded")
-            time.sleep(0.25)
+            try:
+                ready = request_json(endpoint + "/ping", timeout=min(1, remaining))[0] == 200
+            except (OSError, urllib.error.URLError):
+                ready = False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Model readiness deadline exceeded")
+            if ready:
+                break
+            time.sleep(min(0.25, remaining))
         receipt["health_status"] = 200
         receipt["listener_ownership_checked"] = check_listener_ownership(process, port)
         phase = "prediction"
@@ -456,6 +490,7 @@ def cli(argv=None):
     parser.add_argument("--atol", type=float, default=1e-6)
     parser.add_argument("--rtol", type=float, default=1e-5)
     parser.add_argument("--timeout", type=int, default=120)
+    parser.add_argument("--validation-timeout", type=int, default=60)
     parser.add_argument("--inference-timeout", type=int, default=60)
     args = parser.parse_args(argv)
     signals = SimpleNamespace(defer=False, pending=None)
@@ -483,6 +518,7 @@ def cli(argv=None):
             rtol=args.rtol,
             timeout=args.timeout,
             inference_timeout=args.inference_timeout,
+            validation_timeout=args.validation_timeout,
             _signals=signals,
         )
     finally:

@@ -30,7 +30,7 @@ Receipts now record `digest_scheme: 2`. For each file in sorted order, the contr
   --atol 1e-7 --rtol 0
 ```
 
-Choose tolerance from the client model's numerical contract. Startup and inference have separate deadlines (`--timeout` and `--inference-timeout`). The host controller uses the standard library; MLflow and model libraries belong to the selected environment. The runtime fingerprint records its installed packages, while the client's lockfile remains the reproducible installation authority.
+Choose tolerance from the client model's numerical contract. Each package or NumPy validation process gets 60 seconds by default (`--validation-timeout`). Startup allows 120 seconds (`--timeout`). Each inference request allows 60 seconds (`--inference-timeout`), including the response body. The controller rejects responses over 64 MiB, including errors. The host controller uses the standard library; MLflow and model libraries belong to the selected environment. The runtime fingerprint records its installed packages, while the client's lockfile remains the reproducible installation authority.
 
 The controller hashes the source package, copies it into a fresh private workspace and starts `mlflow models serve` from that workspace with one worker. It binds only to loopback, disables bytecode writes and avoids network weight downloads. It checks `/ping`, calls `/invocations`, compares output fields/shapes/values and requires the invalid request to return HTTP 400. The source and copied package hashes must still match afterward.
 
