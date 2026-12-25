@@ -1,4 +1,5 @@
 import copy
+import fcntl
 import json
 import subprocess
 
@@ -21,7 +22,12 @@ def config():
                 "kind": "gate",
                 "checks": [{"path": "model.json", "metric": "loss", "max": 0.3}],
             },
-            {"name": "publish", "command": ["track"], "publishes_candidate": True},
+            {
+                "name": "publish",
+                "command": ["track"],
+                "publishes_candidate": True,
+                "outputs": ["publication.json"],
+            },
         ],
     }
 
@@ -200,6 +206,8 @@ def test_later_container_blocks_resume(local_batch, monkeypatch, status):
         calls.append(args)
         if args[1] == "ps":
             return listing
+        if args[-1] == "track":
+            (output / "publication.json").write_text("{}")
         if args[-1] == "deliver":
             receipt = json.loads(path.read_text())
             assert receipt["status"] == "running"
@@ -264,6 +272,7 @@ def test_unknown_publication_requires_confirmation(local_batch, monkeypatch, los
     cfg, data, output = local_batch
     runs = []
     publications = []
+    destination = output
     write = batch.write_json
 
     def write_receipt(path, receipt):
@@ -276,6 +285,7 @@ def test_unknown_publication_requires_confirmation(local_batch, monkeypatch, los
             runs.append(args[-1])
             if args[-1] == "track":
                 publications.append(args)
+                (destination / "publication.json").write_text("{}")
                 if len(publications) == 1 and not lost_receipt:
                     raise subprocess.TimeoutExpired(args, 1)
         return subprocess.CompletedProcess(args, 0, b"")
@@ -295,6 +305,7 @@ def test_unknown_publication_requires_confirmation(local_batch, monkeypatch, los
     other = output.parent / "other"
     other.mkdir()
     (other / "model.json").write_text('{"loss": 0.2}')
+    destination = other
     batch.execute(cfg, data, other)
     first, retry, new = [
         next(arg for arg in args if arg.startswith("MLOPS_PUBLICATION_KEY="))
@@ -368,6 +379,295 @@ def test_read_only_retry_cannot_repeat_publication(local_batch, monkeypatch):
 
     monkeypatch.setattr(batch.run_stage, "with_options", with_options)
     monkeypatch.setattr(batch, "container", container)
+    (output / ".batch-ops").mkdir()
     with pytest.raises(RuntimeError, match="external failure"):
-        batch.execute(cfg, data, output)
+        batch.batch_flow.fn(cfg, data, output)
     assert calls == ["ready", "ready", "gate", "publish"]
+
+
+def test_memory_swap_matches_memory(tmp_path, monkeypatch):
+    calls = []
+
+    def docker(args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(batch.subprocess, "run", docker)
+    cfg = {**config(), "memory": "7g"}
+    batch.container(cfg["stages"][0], cfg, tmp_path, tmp_path, tmp_path, 1, "flow")
+    args = calls[0]
+    assert args[args.index("--memory-swap") + 1] == args[args.index("--memory") + 1] == "7g"
+
+
+def test_resume_with_longer_deadline(local_batch, monkeypatch):
+    _, data, output = local_batch
+    cfg = config()
+    cfg["stages"][0]["timeout_seconds"] = 10
+    cfg["stages"][2]["timeout_seconds"] = 1
+    calls = []
+    keys = []
+
+    def docker(args, **kwargs):
+        if args[1] == "run":
+            calls.append((args[-1], kwargs["timeout"]))
+            if args[-1] == "track":
+                keys.append(next(a for a in args if a.startswith("MLOPS_PUBLICATION_KEY=")))
+                if kwargs["timeout"] == 1:
+                    raise subprocess.TimeoutExpired(args, 1)
+                (output / "publication.json").write_text("{}")
+        return subprocess.CompletedProcess(args, 0, b"")
+
+    monkeypatch.setattr(batch.subprocess, "run", docker)
+    with pytest.raises(subprocess.TimeoutExpired):
+        batch.execute(cfg, data, output)
+    state = output / ".batch-ops"
+    fit = state / "fit.json"
+    receipt = json.loads(fit.read_text())
+    receipt["identity"] = batch.canonical({"config": cfg, "stage": cfg["stages"][0]})
+    batch.write_json(fit, receipt)
+    cfg["stages"][2]["timeout_seconds"] = 600
+    batch.execute(cfg, data, output, confirm_republish=["publish"])
+    assert calls == [("train", 10), ("track", 1), ("track", 600)]
+    assert keys[0] == keys[1]
+    assert json.loads((state / "publish.json").read_text())["attempt"] == 2
+
+
+def test_gate_rejects_deadline():
+    cfg = config()
+    cfg["stages"][1]["timeout_seconds"] = 60
+    with pytest.raises(ValueError, match="timeout_seconds"):
+        batch.validate_config(cfg)
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_receipt_records_log_bytes(local_batch, monkeypatch, code):
+    cfg, data, output = local_batch
+    state = output / ".batch-ops"
+    state.mkdir()
+
+    def docker(args, **kwargs):
+        if args[1] == "run":
+            kwargs["stdout"].write("hello\n")
+        return subprocess.CompletedProcess(args, code if args[1] == "run" else 0)
+
+    monkeypatch.setattr(batch.subprocess, "run", docker)
+    args = cfg["stages"][0], cfg, data, output, state, "flow"
+    if code:
+        with pytest.raises(RuntimeError):
+            batch.run_stage.fn(*args)
+    else:
+        batch.run_stage.fn(*args)
+    receipt = json.loads((state / "ready.json").read_text())
+    assert receipt["log_bytes"] == (state / "ready-attempt-1.log").stat().st_size == 6
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        {"path": "m", "metric": "loss"},
+        {"path": "m", "metric": "loss", "max": "0.3"},
+        {"path": "m", "metric": "loss", "min": True},
+        {"path": "m", "metric": "loss", "max": float("inf")},
+        {"path": "m", "metric": 1, "min": 0},
+        {"path": 1, "metric": "loss", "min": 0},
+        None,
+    ],
+)
+def test_invalid_gate_check(check):
+    cfg = config()
+    cfg["stages"][1]["checks"] = [check]
+    with pytest.raises(ValueError):
+        batch.validate_config(cfg)
+
+
+@pytest.mark.parametrize("field", ["input_files", "outputs"])
+@pytest.mark.parametrize("value", ["model.json", [""], [1]])
+def test_invalid_artifact_list(field, value):
+    cfg = config()
+    target = cfg if field == "input_files" else cfg["stages"][0]
+    target[field] = value
+    with pytest.raises(ValueError):
+        batch.validate_config(cfg)
+
+
+def test_input_hashes_only_before_containers_and_at_start(local_batch, monkeypatch):
+    _, data, output = local_batch
+    cfg = config()
+    (output / "publication.json").write_text("{}")
+    reads = []
+    digest = batch.digest
+
+    def count(path):
+        if path.parent == data:
+            reads.append(path.name)
+        return digest(path)
+
+    monkeypatch.setattr(batch, "digest", count)
+    monkeypatch.setattr(batch, "container", lambda *args: {})
+    batch.execute(cfg, data, output)
+    assert reads == ["train.json"] * 3
+    reads.clear()
+    batch.execute(cfg, data, output)
+    assert reads == ["train.json"]
+
+
+def test_changed_input_blocks_next_container(local_batch, monkeypatch):
+    cfg, data, output = local_batch
+    calls = []
+
+    def container(stage, *args):
+        calls.append(stage["name"])
+        (data / "train.json").write_text("changed")
+        return {}
+
+    monkeypatch.setattr(batch, "container", container)
+    with pytest.raises(ValueError, match="Inputs changed"):
+        batch.execute(cfg, data, output)
+    assert calls == ["ready"]
+
+
+def test_incident_keeps_first_resolution(local_batch, monkeypatch):
+    _, data, output = local_batch
+    cfg = config()
+    cfg["stages"] = cfg["stages"][1:2]
+    state = output / ".batch-ops"
+    path = state / "incident.json"
+    model = output / "model.json"
+    model.write_text('{"loss": 1}')
+    monkeypatch.setattr(batch.flow_run, "id", "first")
+    with pytest.raises(batch.GateRejected):
+        batch.execute(cfg, data, output)
+    model.write_text('{"loss": 0.1}')
+    monkeypatch.setattr(batch.flow_run, "id", "second")
+    batch.execute(cfg, data, output)
+    resolved = json.loads(path.read_text())
+    assert resolved["resolved_by"] == "second" and resolved["resolved_at"]
+    monkeypatch.setattr(batch.flow_run, "id", "third")
+    batch.execute(cfg, data, output)
+    assert json.loads(path.read_text()) == resolved
+    model.write_text('{"loss": 1}')
+    monkeypatch.setattr(batch.flow_run, "id", "fourth")
+    with pytest.raises(ValueError, match="changed"):
+        batch.execute(cfg, data, output)
+    assert json.loads((state / "incident-first.json").read_text()) == resolved
+    assert json.loads(path.read_text())["prefect_flow_run_id"] == "fourth"
+
+
+def test_publisher_requires_outputs():
+    cfg = config()
+    del cfg["stages"][2]["outputs"]
+    with pytest.raises(ValueError, match="output"):
+        batch.validate_config(cfg)
+
+
+def test_completed_publication_reused(local_batch, monkeypatch):
+    cfg, data, output = local_batch
+    calls = []
+
+    def container(stage, *args):
+        if stage.get("publishes_candidate"):
+            calls.append(stage["name"])
+            (output / "publication.json").write_text("{}")
+        return {}
+
+    monkeypatch.setattr(batch, "container", container)
+    batch.execute(cfg, data, output)
+    batch.execute(cfg, data, output)
+    assert calls == ["publish"]
+
+
+def test_output_lock_blocks_resume(local_batch):
+    cfg, data, output = local_batch
+    state = output / ".batch-ops"
+    state.mkdir()
+    with (state / "lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(BlockingIOError):
+            batch.execute(cfg, data, output)
+
+
+def test_gate_file_changed_during_check(local_batch, monkeypatch):
+    cfg, data, output = local_batch
+    state = output / ".batch-ops"
+    state.mkdir()
+    gate = batch.gate
+
+    def replace_metric(output, checks):
+        result = gate(output, checks)
+        (output / "model.json").write_text('{"loss": 9}')
+        return result
+
+    monkeypatch.setattr(batch, "gate", replace_metric)
+    with pytest.raises(ValueError, match="changed"):
+        batch.run_stage.fn(cfg["stages"][1], cfg, data, output, state, "flow")
+    assert json.loads((state / "gate.json").read_text())["status"] == "failed"
+
+
+def test_command_requires_argument_list():
+    cfg = config()
+    cfg["stages"][0]["command"] = ["train", "two words"]
+    batch.validate_config(cfg)
+    cfg["stages"][0]["command"] = "train"
+    with pytest.raises(ValueError, match="command"):
+        batch.validate_config(cfg)
+
+
+def test_publication_retries_rejected():
+    cfg = config()
+    cfg["stages"][0].update(read_only=True, retries=2)
+    batch.validate_config(cfg)
+    cfg["stages"][2].update(read_only=True, retries=1)
+    with pytest.raises(ValueError, match="publication"):
+        batch.validate_config(cfg)
+
+
+def test_read_only_requires_boolean():
+    cfg = config()
+    cfg["stages"][0]["read_only"] = "false"
+    with pytest.raises(ValueError, match="read_only"):
+        batch.validate_config(cfg)
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_publish_rechecks_shared_artifact_once(local_batch, monkeypatch, changed):
+    _, data, output = local_batch
+    cfg = config()
+    state = output / ".batch-ops"
+    state.mkdir()
+    model = output / "model.json"
+    calls = []
+    reads = []
+    digest = batch.digest
+
+    def count(path):
+        if path == model:
+            reads.append(path)
+        return digest(path)
+
+    monkeypatch.setattr(batch, "container", lambda stage, *args: calls.append(stage["name"]) or {})
+    for stage in cfg["stages"][:2]:
+        batch.run_stage.fn(stage, cfg, data, output, state, "flow")
+    monkeypatch.setattr(batch, "digest", count)
+    (output / "publication.json").write_text("{}")
+    args = cfg["stages"][2], cfg, data, output, state, "flow"
+    if changed:
+        model.write_text('{"loss": 9}')
+        with pytest.raises(ValueError, match="changed"):
+            batch.run_stage.fn(*args)
+        assert calls == ["fit"]
+    else:
+        batch.run_stage.fn(*args)
+        assert calls == ["fit", "publish"]
+    assert reads == [model]
+
+
+def test_artifact_links_stay_inside_root(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "train").write_text("original")
+    link = data / "current"
+    link.symlink_to("train")
+    assert batch.fingerprints(data, ["current"]) == {"current": batch.digest(data / "train")}
+    (data / "outside").symlink_to(tmp_path / "other")
+    with pytest.raises(ValueError, match="escapes"):
+        batch.fingerprints(data, ["outside"])

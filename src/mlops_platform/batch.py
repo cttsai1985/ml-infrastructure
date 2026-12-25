@@ -54,14 +54,25 @@ def confined(root, relative):
     return candidate
 
 
-def fingerprints(root, names):
+def fingerprints(root, names, verified=None):
     result = {}
+    if verified is None:
+        verified = {}
     for name in names:
         path = confined(root, name)
-        if not path.is_file() or path.is_symlink():
+        if not path.is_file():
             raise ValueError(f"Required regular artifact missing: {name}")
-        result[name] = digest(path)
+        if path not in verified:
+            verified[path] = digest(path)
+        result[name] = verified[path]
     return result
+
+
+def without_deadlines(config):
+    stages = [
+        {k: v for k, v in stage.items() if k != "timeout_seconds"} for stage in config["stages"]
+    ]
+    return {**config, "stages": stages}
 
 
 def validate_config(config):
@@ -77,6 +88,10 @@ def validate_config(config):
         raise ValueError("Memory allocation must be between 1g and 16g")
     if not config.get("owner") or not config.get("input_files"):
         raise ValueError("Specify the operator and input files")
+    if not isinstance(config["input_files"], list) or not all(
+        isinstance(item, str) and item for item in config["input_files"]
+    ):
+        raise ValueError("input_files must be a list of non-empty strings")
     if not re.fullmatch(r"(?:[a-z0-9][a-z0-9._/:-]*@sha256:|sha256:)[0-9a-f]{64}", config["image"]):
         raise ValueError("Pin the Docker image by immutable digest")
     network = config.get("network", "none")
@@ -95,28 +110,57 @@ def validate_config(config):
         if name in {"manifest", "status", "incident"}:
             raise ValueError(f"Stage name {name} is reserved")
         names.add(name)
+        outputs = stage.get("outputs", [])
+        if not isinstance(outputs, list) or not all(isinstance(x, str) and x for x in outputs):
+            raise ValueError("outputs must be a list of non-empty strings")
+        checks = stage.get("checks", [])
+        if not isinstance(checks, list):
+            raise ValueError("Quality gate checks must be a list")
+        for check in checks:
+            if not isinstance(check, dict) or not all(
+                isinstance(check.get(key), str) and check[key] for key in ("path", "metric")
+            ):
+                raise ValueError("Quality gate needs a path and metric")
+            if "min" not in check and "max" not in check:
+                raise ValueError("Quality gate requires a threshold")
+            for key in ("min", "max"):
+                if key in check:
+                    value = check[key]
+                    if type(value) not in (int, float) or not math.isfinite(value):
+                        raise ValueError("Quality gate thresholds must be finite numbers")
         for artifact in stage_artifacts(stage):
             if Path(os.path.normpath(artifact)).is_relative_to(".batch-ops"):
                 raise ValueError("Stage artifacts cannot use .batch-ops")
         kind = stage.get("kind", "container")
         if kind == "gate":
+            if "timeout_seconds" in stage:
+                raise ValueError("Quality gates do not support timeout_seconds")
             if stage.get("retries", 0):
                 raise ValueError("Quality rejection is not retried")
-            if not stage.get("checks"):
+            if not checks:
                 raise ValueError("Quality gate needs checks")
             gated = True
         elif kind == "container":
-            if not stage.get("command") or any(
-                not isinstance(x, str) or not x for x in stage["command"]
+            command = stage.get("command")
+            if (
+                not isinstance(command, list)
+                or not command
+                or any(not isinstance(x, str) or not x for x in command)
             ):
                 raise ValueError("Use a command argument vector")
             if not 1 <= stage.get("timeout_seconds", 600) <= 86400:
                 raise ValueError("Stage deadline must be between 1 and 86400 seconds")
             retries = stage.get("retries", 0)
+            if not isinstance(stage.get("read_only", False), bool):
+                raise ValueError("read_only must be a boolean")
+            if stage.get("publishes_candidate") and retries:
+                raise ValueError("Candidate publication cannot request retries")
             if retries not in (0, 1, 2) or (retries and not stage.get("read_only")):
                 raise ValueError("Only explicitly read-only stages allow at most two retries")
             if stage.get("publishes_candidate") and not gated:
                 raise ValueError("Candidate publication requires an earlier quality gate")
+            if stage.get("publishes_candidate") and not outputs:
+                raise ValueError("Candidate publication requires declared outputs")
         else:
             raise ValueError("Unsupported stage kind")
     if not names or not gated:
@@ -186,6 +230,8 @@ def container(stage, config, data, output, state, attempt, workflow_id, name=Non
         str(config.get("cpus", 4)),
         "--memory",
         config.get("memory", "4g"),
+        "--memory-swap",
+        config.get("memory", "4g"),
         "--pids-limit",
         "256",
         "--cap-drop",
@@ -207,7 +253,8 @@ def container(stage, config, data, output, state, attempt, workflow_id, name=Non
     ]
     if stage.get("publishes_candidate"):
         manifest = json.loads((state / "manifest.json").read_text())
-        key = canonical({"output": str(output.resolve()), "manifest": manifest, "stage": stage})
+        frozen = next(s for s in manifest["config"]["stages"] if s["name"] == stage["name"])
+        key = canonical({"output": str(output.resolve()), "manifest": manifest, "stage": frozen})
         arguments.extend(["--env", f"MLOPS_PUBLICATION_KEY={key}"])
     for key in ["MLFLOW_TRACKING_URI", "MLFLOW_TRACKING_USERNAME", "MLFLOW_TRACKING_PASSWORD"]:
         if key in os.environ and config.get("network", "none") != "none":
@@ -250,19 +297,41 @@ def run_stage(stage, config, data, output, state, workflow_id):
         if (state / "manifest.json").exists()
         else None
     )
-    if run_identity and fingerprints(data, config["input_files"]) != run_identity["input_hashes"]:
-        raise ValueError("Inputs changed during the workflow")
-    identity = canonical({"config": config, "stage": stage})
+    stage_config = stage.copy()
+    stage_config.pop("timeout_seconds", None)
+    identity = canonical({"config": without_deadlines(config), "stage": stage_config})
     if path.exists():
         previous = json.loads(path.read_text())
         if previous.get("status") == "completed" and stage_artifacts(stage):
             if previous["identity"] != identity:
-                raise ValueError("Stage identity changed; use a new output directory")
+                # Older receipts included the original deadlines in both fields.
+                frozen = run_identity["config"] if run_identity else config
+                original = next((s for s in frozen["stages"] if s["name"] == stage["name"]), None)
+                if (
+                    without_deadlines(frozen) != without_deadlines(config)
+                    or stage not in config["stages"]
+                    or previous["identity"] != canonical({"config": frozen, "stage": original})
+                ):
+                    raise ValueError("Stage identity changed; use a new output directory")
             actual = fingerprints(output, stage_artifacts(stage))
             if actual != previous["outputs"]:
                 raise ValueError("Completed stage outputs changed; refusing unsafe resume")
             event(state, "stage_reused", stage=stage["name"], prefect_flow_run_id=workflow_id)
             return previous
+    if stage.get("kind") != "gate" and run_identity:
+        if fingerprints(data, config["input_files"]) != run_identity["input_hashes"]:
+            raise ValueError("Inputs changed during the workflow")
+    if stage.get("publishes_candidate"):
+        verified = {}
+        for earlier in config["stages"]:
+            if earlier["name"] == stage["name"]:
+                break
+            prior = json.loads((state / f"{earlier['name']}.json").read_text())
+            if prior["status"] != "completed":
+                raise ValueError("Publication requires completed earlier stages")
+            actual = fingerprints(output, stage_artifacts(earlier), verified)
+            if actual != prior["outputs"]:
+                raise ValueError("Completed stage outputs changed before publication")
     attempt = 1
     if path.exists():
         attempt = json.loads(path.read_text()).get("attempt", 0) + 1
@@ -287,14 +356,17 @@ def run_stage(stage, config, data, output, state, workflow_id):
     started = time.monotonic()
     try:
         if stage.get("kind") == "gate":
+            before = fingerprints(output, stage_artifacts(stage))
             details = {"checks": gate(output, stage["checks"])}
+            outputs = fingerprints(output, stage_artifacts(stage))
+            if before != outputs:
+                raise ValueError("Quality gate artifacts changed during evaluation")
         else:
             details = container(
                 stage, config, data, output, state, attempt, workflow_id, receipt["container"]
             )
-        receipt.update(
-            status="completed", outputs=fingerprints(output, stage_artifacts(stage)), **details
-        )
+            outputs = fingerprints(output, stage_artifacts(stage))
+        receipt.update(status="completed", outputs=outputs, **details)
     except BaseException as error:
         receipt.update(status="failed", error_type=type(error).__name__)
         if isinstance(error, GateRejected):
@@ -308,6 +380,10 @@ def run_stage(stage, config, data, output, state, workflow_id):
         )
         raise
     finally:
+        if "container" in receipt:
+            log = state / f"{stage['name']}-attempt-{attempt}.log"
+            if log.is_file():
+                receipt["log_bytes"] = log.stat().st_size
         receipt["elapsed_seconds"] = time.monotonic() - started
         receipt["finished_at"] = datetime.now(UTC).isoformat()
         write_json(path, receipt)
@@ -321,6 +397,7 @@ def batch_flow(config, data, output):
     state = Path(output) / ".batch-ops"
     workflow_id = str(flow_run.id)
     results = []
+    incident_path = state / "incident.json"
     try:
         for stage in config["stages"]:
             result = run_stage.with_options(
@@ -344,19 +421,23 @@ def batch_flow(config, data, output):
             "owner": config["owner"],
             "recovery": (
                 "Inspect the private stage log and incident. Fix the external fault and rerun "
-                "the identical config. Changed inputs or completed outputs need a new directory; "
-                "partial failed training outputs need explicit operator recovery."
+                "with the same config except for deadlines. Changed inputs or completed outputs "
+                "need a new directory. Partial training outputs need operator recovery."
             ),
         }
-        write_json(state / "incident.json", status)
+        if incident_path.exists():
+            previous = json.loads(incident_path.read_text())
+            incident_path.rename(state / f"incident-{previous['prefect_flow_run_id']}.json")
+        write_json(incident_path, status)
         event(state, "workflow_failed", **status)
         raise
     finally:
         write_json(state / "status.json", status)
-    if (state / "incident.json").exists():
-        incident = json.loads((state / "incident.json").read_text())
-        incident.update(resolved_at=datetime.now(UTC).isoformat(), resolved_by=workflow_id)
-        write_json(state / "incident.json", incident)
+    if incident_path.exists():
+        incident = json.loads(incident_path.read_text())
+        if "resolved_at" not in incident:
+            incident.update(resolved_at=datetime.now(UTC).isoformat(), resolved_by=workflow_id)
+            write_json(incident_path, incident)
     event(state, "workflow_completed", **status)
     return status
 
@@ -385,7 +466,9 @@ def execute(config, data, output, confirm_republish=()):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         manifest = state / "manifest.json"
         if manifest.exists():
-            if json.loads(manifest.read_text()) != identity:
+            saved = json.loads(manifest.read_text())
+            saved["config"] = without_deadlines(saved["config"])
+            if saved != {**identity, "config": without_deadlines(config)}:
                 raise ValueError("Input/config identity changed; use a new output directory")
         else:
             write_json(manifest, identity)
