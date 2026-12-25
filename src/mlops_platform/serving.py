@@ -12,12 +12,14 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 
 def package_digest(path: Path) -> str:
@@ -30,7 +32,10 @@ def package_digest(path: Path) -> str:
         if item.is_symlink() or not (item.is_file() or item.is_dir()):
             raise ValueError("Model packages must contain regular files and directories only")
         if item.is_file():
-            digest.update(str(item.relative_to(path)).encode() + b"\0")
+            name = item.relative_to(path).as_posix().encode()
+            digest.update(len(name).to_bytes(8))
+            digest.update(name)
+            digest.update(item.stat().st_size.to_bytes(8))
             with item.open("rb") as stream:
                 for block in iter(lambda: stream.read(1024 * 1024), b""):
                     digest.update(block)
@@ -97,6 +102,41 @@ def port_listening(port: int) -> bool:
     with socket.socket() as probe:
         probe.settimeout(0.25)
         return probe.connect_ex(("127.0.0.1", port)) == 0
+
+
+def check_listener_ownership(process, port: int) -> bool:
+    """Require every listener on this port to belong to the canary session on Linux."""
+    if sys.platform != "linux":
+        return False
+    listeners = set()
+    for table in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
+        try:
+            rows = table.read_text().splitlines()[1:]
+        except FileNotFoundError:
+            if table.name == "tcp6":
+                continue
+            raise
+        for row in rows:
+            fields = row.split()
+            if fields[3] == "0A" and int(fields[1].split(":")[1], 16) == port:
+                listeners.add(f"socket:[{fields[9]}]")
+    if listeners:
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdecimal():
+                continue
+            try:
+                if os.getsid(int(entry.name)) != process.pid:
+                    continue
+                for fd in (entry / "fd").iterdir():
+                    try:
+                        listeners.discard(os.readlink(fd))
+                    except FileNotFoundError:
+                        continue
+                    if not listeners:
+                        return True
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+    raise RuntimeError("Cannot confirm that the canary session owns the listener")
 
 
 def stop_server(process, port: int, *, timeout=15) -> None:
@@ -186,6 +226,7 @@ def verify_model(
     timeout=120,
     inference_timeout=60,
     port: int | None = None,
+    _signals=None,
 ) -> dict:
     """Copy, validate, serve, compare and stop one trusted client model package.
 
@@ -235,6 +276,8 @@ def verify_model(
         "engine": "MLflow Model Serving",
         "started_at": datetime.now(UTC).isoformat(),
         "model_package_sha256": digest,
+        "digest_scheme": 2,
+        "listener_ownership_checked": False,
         "declared_digest_checked": expected_digest is not None,
         "runtime_kind": "client_python_environment",
         "runtime_python": str(runtime_python),
@@ -325,6 +368,9 @@ print(json.dumps({'python': sys.version.split()[0],
         phase = "startup"
         descriptor = os.open(output / "server.log", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "w") as log:
+            # A signal inside Popen must not strand a child before we have its handle.
+            if _signals is not None:
+                _signals.defer = True
             process = subprocess.Popen(
                 command,
                 cwd=workspace,
@@ -333,6 +379,11 @@ print(json.dumps({'python': sys.version.split()[0],
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
+            private_json(output / "server.pid", process.pid)
+            if _signals is not None:
+                _signals.defer = False
+                if _signals.pending is not None:
+                    raise _signals.pending
         deadline = time.monotonic() + timeout
         while True:
             if process.poll() is not None:
@@ -346,6 +397,7 @@ print(json.dumps({'python': sys.version.split()[0],
                 raise TimeoutError("Model readiness deadline exceeded")
             time.sleep(0.25)
         receipt["health_status"] = 200
+        receipt["listener_ownership_checked"] = check_listener_ownership(process, port)
         phase = "prediction"
         status, body = request_json(endpoint + "/invocations", payload, timeout=inference_timeout)
         if status != 200:
@@ -371,6 +423,8 @@ print(json.dumps({'python': sys.version.split()[0],
         failure = error
         receipt.update(status="failed", failed_phase=phase, error_type=type(error).__name__)
     finally:
+        if _signals is not None:
+            _signals.defer = True
         try:
             if process is not None:
                 stop_server(process, port)
@@ -381,6 +435,9 @@ print(json.dumps({'python': sys.version.split()[0],
             )
             if failure is None:
                 failure = error
+        if failure is None and _signals is not None and _signals.pending is not None:
+            failure = _signals.pending
+            receipt.update(status="failed", failed_phase="cleanup", error_type="SystemExit")
         receipt["finished_at"] = datetime.now(UTC).isoformat()
         private_json(output / "receipt.json", receipt)
     if failure is not None:
@@ -401,19 +458,36 @@ def cli(argv=None):
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--inference-timeout", type=int, default=60)
     args = parser.parse_args(argv)
-    receipt = verify_model(
-        args.model,
-        args.python,
-        args.request,
-        args.expected,
-        args.output,
-        expected_digest=args.digest,
-        invalid_request=args.invalid_request,
-        atol=args.atol,
-        rtol=args.rtol,
-        timeout=args.timeout,
-        inference_timeout=args.inference_timeout,
-    )
+    signals = SimpleNamespace(defer=False, pending=None)
+
+    def cancel(signum, frame):
+        if signals.pending is None:
+            signals.pending = SystemExit(128 + signum)
+            if not signals.defer:
+                raise signals.pending
+
+    previous = {}
+    try:
+        if os.name == "posix":
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                previous[sig] = signal.signal(sig, cancel)
+        receipt = verify_model(
+            args.model,
+            args.python,
+            args.request,
+            args.expected,
+            args.output,
+            expected_digest=args.digest,
+            invalid_request=args.invalid_request,
+            atol=args.atol,
+            rtol=args.rtol,
+            timeout=args.timeout,
+            inference_timeout=args.inference_timeout,
+            _signals=signals,
+        )
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
     print(json.dumps(receipt, indent=2))
 
 

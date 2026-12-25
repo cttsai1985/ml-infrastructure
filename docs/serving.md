@@ -15,6 +15,8 @@ A solution supplies an MLflow Model package and a prediction contract. The share
 
 The model package is executable code. Accept it only from the selected trusted release process. A checksum detects differences; it does not establish trust or model quality.
 
+Receipts now record `digest_scheme: 2`. For each file in sorted order, the controller hashes the byte length of the relative path, the path, the file size and the contents. Both lengths use eight bytes in big-endian order. Recompute earlier digests with `package_digest()` on the reviewed package before using `--digest`. This includes digests in older JSON evidence.
+
 ## Verify the real endpoint
 
 ```bash
@@ -32,7 +34,11 @@ Choose tolerance from the client model's numerical contract. Startup and inferen
 
 The controller hashes the source package, copies it into a fresh private workspace and starts `mlflow models serve` from that workspace with one worker. It binds only to loopback, disables bytecode writes and avoids network weight downloads. It checks `/ping`, calls `/invocations`, compares output fields/shapes/values and requires the invalid request to return HTTP 400. The source and copied package hashes must still match afterward.
 
-The temporary server process group is terminated and its endpoint must be released before completion. This matters for version changes: a readiness request sent before an old server finishes stopping can observe the wrong model. The synthetic lifecycle check explicitly exercises v1 → v2 → v1; application checks compare the selected package to that application's native predictions.
+On Linux, after `/ping` succeeds, the controller checks listener ownership through `/proc`. It sends prediction rows only if it can confirm that the server or a worker in its session holds the listening socket. The receipt records `listener_ownership_checked` as true after a successful check. Other systems skip this check and record false.
+
+The controller stops the temporary server process group and checks that the port is free. If the CLI receives SIGTERM or SIGHUP during server startup or inference, it finishes starting the process if necessary, stops the group and writes a failed receipt. The CLI ignores further SIGTERM and SIGHUP signals during cleanup. SIGKILL prevents cleanup. Check `server.pid` in the output directory and confirm the process identity before stopping a surviving group.
+
+The synthetic lifecycle check exercises v1 → v2 → v1. Application checks compare the selected package to the application's native predictions.
 
 ## Use the verified model
 

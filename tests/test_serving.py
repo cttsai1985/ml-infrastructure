@@ -65,7 +65,7 @@ def test_inference_uses_fresh_copy_and_always_cleans_up(tmp_path, monkeypatch, i
         "signature": {"inputs": "fixture", "outputs": "fixture"},
     }
     monkeypatch.setattr(serving, "runtime_json", lambda *a: metadata)
-    process = SimpleNamespace(poll=lambda: None)
+    process = SimpleNamespace(pid=123, poll=lambda: None)
     launches, cleaned = [], []
 
     def launch(command, **kwargs):
@@ -82,6 +82,7 @@ def test_inference_uses_fresh_copy_and_always_cleans_up(tmp_path, monkeypatch, i
     monkeypatch.setenv("MLFLOW_TRACKING_PASSWORD", "must-not-reach-canary")
     monkeypatch.setenv("PYTHONPATH", "/producer-only-code")
     monkeypatch.setattr(serving.subprocess, "Popen", launch)
+    monkeypatch.setattr(serving, "check_listener_ownership", lambda *a: False)
     monkeypatch.setattr(serving, "request_json", request)
     monkeypatch.setattr(serving, "stop_server", lambda proc, port: cleaned.append(proc))
     if inference_status == 200:
@@ -102,6 +103,7 @@ def test_inference_uses_fresh_copy_and_always_cleans_up(tmp_path, monkeypatch, i
     assert options["start_new_session"] is True
     receipt = json.loads((args[-1] / "receipt.json").read_text())
     assert receipt["cleanup_complete"] is True
+    assert receipt["digest_scheme"] == 2
     assert "predictions" not in receipt and "dataframe_split" not in receipt
     assert (args[-1] / "receipt.json").stat().st_mode & 0o077 == 0
     if inference_status == 500:
@@ -143,3 +145,162 @@ def test_cleanup_kills_child_that_outlives_mlflow_parent():
         except ProcessLookupError:
             pass
         process.wait(timeout=5)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+@pytest.mark.parametrize("sig", ["SIGTERM", "SIGHUP"])
+@pytest.mark.parametrize("phase", ["startup", "prediction"])
+def test_cli_signal_stops_server_and_records_failure(tmp_path, sig, phase):
+    sig = getattr(signal, sig)
+    model, _, request, expected, output = model_files(tmp_path)
+    runtime = tmp_path / "runtime"
+    runtime.write_text(
+        f"#!{sys.executable}\n"
+        """
+import http.server, os, sys, time
+from pathlib import Path
+
+if sys.argv[1] == "-c":
+    print('{"python":"3.12","mlflow":"stub","packages":[]}')
+    sys.exit()
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+
+    def do_POST(self):
+        Path("predicting").touch()
+        time.sleep(30)
+
+port = int(sys.argv[sys.argv.index("--port") + 1])
+if os.fork():
+    os.wait()
+else:
+    server = http.server.HTTPServer(("127.0.0.1", port), Handler)
+    Path("ready").write_text(f"{os.getppid()} {port}")
+    server.serve_forever()
+"""
+    )
+    runtime.chmod(0o700)
+    controller = """
+import subprocess, sys, time
+from mlops_platform import serving
+
+if sys.argv.pop(1) == "startup":
+    popen = subprocess.Popen
+    def launch(*args, **kwargs):
+        process = popen(*args, **kwargs)
+        if kwargs.get("start_new_session"):
+            deadline = time.monotonic() + 5
+            while not (kwargs["cwd"] / "resume").exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+        return process
+    subprocess.Popen = launch
+serving.cli()
+"""
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            controller,
+            phase,
+            "--model",
+            model,
+            "--python",
+            runtime,
+            "--request",
+            request,
+            "--expected",
+            expected,
+            "--output",
+            output,
+        ]
+    )
+    workspace = output / "workspace"
+    marker = workspace / ("ready" if phase == "startup" else "predicting")
+    ready = workspace / "ready"
+    try:
+        deadline = time.monotonic() + 10
+        while not marker.exists() or not ready.stat().st_size:
+            assert process.poll() is None
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        pid, port = map(int, ready.read_text().split())
+        process.send_signal(sig)
+        (workspace / "resume").touch()
+        process.wait(timeout=10)
+        assert not serving.port_listening(port)
+        receipt = json.loads((output / "receipt.json").read_text())
+        assert receipt["status"] == "failed"
+        assert receipt["cleanup_complete"] is True
+        assert receipt["failed_phase"] == phase
+        if phase == "prediction":
+            assert receipt["listener_ownership_checked"] is (sys.platform == "linux")
+        assert process.returncode == 128 + sig
+        assert int((output / "server.pid").read_text()) == pid
+    finally:
+        process.kill()
+        process.wait()
+        if ready.exists():
+            try:
+                os.killpg(int(ready.read_text().split()[0]), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def test_package_digest_distinguishes_file_boundaries(tmp_path):
+    model = model_files(tmp_path)[0]
+    (model / "a.bin").write_bytes(b"first")
+    (model / "b.bin").write_bytes(b"second")
+    digest = serving.package_digest(model)
+    (model / "b.bin").unlink()
+    (model / "a.bin").write_bytes(b"firstb.bin\0second")
+    assert serving.package_digest(model) != digest
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux listener ownership")
+def test_foreign_listener_receives_no_predictions(tmp_path, monkeypatch):
+    import http.server
+    import threading
+
+    args = model_files(tmp_path)
+    requests = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+        def do_POST(self):
+            requests.append(self.path)
+            self.send_response(500)
+            self.end_headers()
+
+    popen = subprocess.Popen
+    stop = serving.stop_server
+
+    def launch(command, **kwargs):
+        nonlocal server
+        port = int(command[command.index("--port") + 1])
+        server = http.server.HTTPServer(("127.0.0.1", port), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return popen([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+
+    def cleanup(process, port):
+        server.shutdown()
+        server.server_close()
+        stop(process, port)
+
+    server = None
+    metadata = {"python": "3.12", "mlflow": "stub", "packages": []}
+    monkeypatch.setattr(serving, "runtime_json", lambda *a: metadata)
+    monkeypatch.setattr(serving.subprocess, "Popen", launch)
+    monkeypatch.setattr(serving, "stop_server", cleanup)
+    with pytest.raises(RuntimeError, match="listener"):
+        serving.verify_model(*args)
+    assert requests == ["/ping"]
+    receipt = json.loads((args[-1] / "receipt.json").read_text())
+    assert receipt["status"] == "failed"
+    assert receipt["listener_ownership_checked"] is False
