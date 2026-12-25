@@ -169,3 +169,205 @@ def test_live_readiness_without_artifacts_is_not_permanently_cached(tmp_path, mo
     batch.run_stage.fn(stage, cfg, tmp_path, tmp_path, state, "first")
     batch.run_stage.fn(stage, cfg, tmp_path, tmp_path, state, "second")
     assert len(calls) == 2
+
+
+@pytest.fixture
+def local_batch(tmp_path, monkeypatch):
+    monkeypatch.setenv("PREFECT_API_URL", "http://approved.invalid/api")
+    monkeypatch.setattr(batch.batch_flow, "with_options", lambda **kwargs: batch.batch_flow.fn)
+    monkeypatch.setattr(batch.run_stage, "with_options", lambda **kwargs: batch.run_stage.fn)
+    data, output = tmp_path / "data", tmp_path / "output"
+    data.mkdir()
+    (data / "train.json").write_text("original")
+    output.mkdir()
+    (output / "model.json").write_text('{"loss": 0.2}')
+    cfg = config()
+    cfg["stages"][0] = {"name": "ready", "command": ["check"], "read_only": True}
+    cfg["stages"].append({"name": "deliver", "command": ["deliver"]})
+    return cfg, data, output
+
+
+@pytest.mark.parametrize("status", ["running", "failed"])
+def test_later_container_blocks_resume(local_batch, monkeypatch, status):
+    cfg, data, output = local_batch
+    state = output / ".batch-ops"
+    state.mkdir()
+    path = state / "deliver.json"
+    batch.write_json(path, {"status": status, "attempt": 1, "container": "old-writer"})
+    calls = []
+
+    def docker(args, **kwargs):
+        calls.append(args)
+        if args[1] == "ps":
+            return listing
+        if args[-1] == "deliver":
+            receipt = json.loads(path.read_text())
+            assert receipt["status"] == "running"
+            assert receipt["container"] == args[args.index("--name") + 1]
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(batch.subprocess, "run", docker)
+    for code, stdout in [(0, b"id"), (1, b"")]:
+        listing = subprocess.CompletedProcess([], code, stdout)
+        with pytest.raises(RuntimeError, match="old-writer"):
+            batch.execute(cfg, data, output)
+        assert calls == [["docker", "ps", "-aq", "--filter", "name=^old-writer$"]]
+        calls.clear()
+    listing = subprocess.CompletedProcess([], 0, b"")
+    batch.execute(cfg, data, output)
+    assert json.loads(path.read_text())["attempt"] == 2
+
+
+@pytest.mark.parametrize("deadline", [True, False])
+def test_cleanup_preserves_stage_result(local_batch, monkeypatch, deadline):
+    cfg, data, output = local_batch
+    state = output / ".batch-ops"
+    stage = cfg["stages"][0]
+    state.mkdir()
+    timeout = subprocess.TimeoutExpired("train", 1)
+
+    def docker(args, **kwargs):
+        if args[1] == "run" and deadline:
+            raise timeout
+        if args[1] == "rm" and not deadline:
+            raise subprocess.TimeoutExpired(args, 30)
+        return subprocess.CompletedProcess(args, int(args[1] == "rm"), b"id")
+
+    monkeypatch.setattr(batch.subprocess, "run", docker)
+    if deadline:
+        with pytest.raises(subprocess.TimeoutExpired) as error:
+            batch.run_stage.fn(stage, cfg, data, output, state, "flow")
+        assert error.value is timeout
+    else:
+        batch.run_stage.fn(stage, cfg, data, output, state, "flow")
+    receipt = json.loads((state / "ready.json").read_text())
+    assert receipt["status"] == ("failed" if deadline else "completed")
+    events = [json.loads(line) for line in (state / "events.jsonl").read_text().splitlines()]
+    assert any(
+        e["event"] == "container_cleanup_failed" and e["container"] == receipt["container"]
+        for e in events
+    )
+    with pytest.raises(RuntimeError, match=receipt["container"]):
+        batch.execute(cfg, data, output)
+
+
+@pytest.mark.parametrize("name", ["manifest", "status", "incident"])
+def test_reserved_stage_names(name):
+    cfg = config()
+    cfg["stages"][0]["name"] = name
+    with pytest.raises(ValueError, match="reserved"):
+        batch.validate_config(cfg)
+
+
+@pytest.mark.parametrize("lost_receipt", [False, True])
+def test_unknown_publication_requires_confirmation(local_batch, monkeypatch, lost_receipt):
+    cfg, data, output = local_batch
+    runs = []
+    publications = []
+    write = batch.write_json
+
+    def write_receipt(path, receipt):
+        if lost_receipt and path.name == "publish.json" and receipt["status"] == "completed":
+            raise OSError("receipt lost")
+        write(path, receipt)
+
+    def docker(args, **kwargs):
+        if args[1] == "run":
+            runs.append(args[-1])
+            if args[-1] == "track":
+                publications.append(args)
+                if len(publications) == 1 and not lost_receipt:
+                    raise subprocess.TimeoutExpired(args, 1)
+        return subprocess.CompletedProcess(args, 0, b"")
+
+    monkeypatch.setattr(batch.subprocess, "run", docker)
+    monkeypatch.setattr(batch, "write_json", write_receipt)
+    with pytest.raises(OSError if lost_receipt else subprocess.TimeoutExpired):
+        batch.execute(cfg, data, output)
+    monkeypatch.setattr(batch, "write_json", write)
+    with pytest.raises(ValueError, match="tracker"):
+        batch.execute(cfg, data, output)
+    with pytest.raises(ValueError, match="tracker"):
+        batch.execute(cfg, data, output, confirm_republish=["deliver"])
+    assert runs == ["check", "track"]
+    batch.execute(cfg, data, output, confirm_republish=["publish"])
+    assert len(publications) == 2
+    other = output.parent / "other"
+    other.mkdir()
+    (other / "model.json").write_text('{"loss": 0.2}')
+    batch.execute(cfg, data, other)
+    first, retry, new = [
+        next(arg for arg in args if arg.startswith("MLOPS_PUBLICATION_KEY="))
+        for args in publications
+    ]
+    assert first == retry
+    assert new != first
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+def test_container_masks_state(tmp_path, monkeypatch, read_only):
+    calls = []
+
+    def docker(args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(batch.subprocess, "run", docker)
+    stage = {**config()["stages"][0], "read_only": read_only}
+    batch.container(stage, config(), tmp_path, tmp_path, tmp_path, 1, "flow")
+    args = calls[0]
+    bind = f"type=bind,src={tmp_path},dst=/outputs" + (",readonly" if read_only else "")
+    index = args.index(bind)
+    assert args[index + 1 : index + 3] == ["--mount", "type=tmpfs,dst=/outputs/.batch-ops"]
+
+
+@pytest.mark.parametrize(
+    "path", [".batch-ops", ".batch-ops/x", "./.batch-ops/x", "a/../.batch-ops/x"]
+)
+@pytest.mark.parametrize("gate", [True, False])
+def test_state_artifacts_rejected(path, gate):
+    cfg = config()
+    if gate:
+        cfg["stages"][1]["checks"][0]["path"] = path
+    else:
+        cfg["stages"][0]["outputs"] = [path]
+    with pytest.raises(ValueError, match="batch-ops"):
+        batch.validate_config(cfg)
+
+
+def test_batch_network():
+    for network in ["none", "mlops-platform_clients", "kaggle-quant-collections_ui"]:
+        batch.validate_config({**config(), "network": network})
+    for network in ["host", "container:x", None, "-bad", ""]:
+        with pytest.raises(ValueError, match="network"):
+            batch.validate_config({**config(), "network": network})
+
+
+def test_read_only_retry_cannot_repeat_publication(local_batch, monkeypatch):
+    cfg, data, output = local_batch
+    cfg["stages"][0]["retries"] = 1
+    cfg["stages"][2].update(read_only=True, retries=1)
+    calls = []
+
+    def with_options(name, retries, **kwargs):
+        def invoke(*args):
+            for attempt in range(retries + 1):
+                calls.append(name)
+                try:
+                    return batch.run_stage.fn(*args)
+                except RuntimeError:
+                    if attempt == retries:
+                        raise
+
+        return invoke
+
+    def container(stage, *args):
+        if len(calls) == 1 or stage.get("publishes_candidate"):
+            raise RuntimeError("external failure")
+        return {}
+
+    monkeypatch.setattr(batch.run_stage, "with_options", with_options)
+    monkeypatch.setattr(batch, "container", container)
+    with pytest.raises(RuntimeError, match="external failure"):
+        batch.execute(cfg, data, output)
+    assert calls == ["ready", "ready", "gate", "publish"]

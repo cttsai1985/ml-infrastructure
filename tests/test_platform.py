@@ -122,3 +122,16 @@ def test_project_runner_uses_argument_vector_and_no_secret_values(tmp_path, monk
         example.docker_command(
             "iceberg", "--privileged@sha256:" + "a" * 64, command, data, output, "none", "id"
         )
+
+
+def test_project_network(tmp_path):
+    example = load_script("project_flow_example", ROOT / "examples/project_flow.py")
+    output = tmp_path / "output"
+    output.mkdir()
+    args = ("iceberg", "sha256:" + "a" * 64, ["train"], tmp_path, output)
+    for network in ["none", "mlops-platform_clients", "kaggle-quant-collections_ui"]:
+        command = example.docker_command(*args, network, "id")
+        assert command[command.index("--network") + 1] == network
+    for network in ["host", "container:x", None, "-bad", ""]:
+        with pytest.raises(ValueError, match="network"):
+            example.docker_command(*args, network, "id")
