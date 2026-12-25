@@ -2,6 +2,7 @@
 """Operate only explicitly named platform stacks; smoke stacks are disposable."""
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import socket
 import subprocess
 import sys
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -82,7 +84,14 @@ def initialize(state: Path, project: str, mlflow_port: int, prefect_port: int) -
     )
     secure_write(
         state / "identity.json",
-        json.dumps({"project": project, "mlflow_port": mlflow_port, "prefect_port": prefect_port}),
+        json.dumps(
+            {
+                "project": project,
+                "mlflow_port": mlflow_port,
+                "prefect_port": prefect_port,
+                "state_id": secrets.token_hex(32),
+            }
+        ),
     )
 
 
@@ -99,6 +108,11 @@ def reject_duplicate_identity(state: Path, project: str) -> None:
 
 
 def state_fingerprint(state: Path) -> str:
+    identity = json.loads((state / "identity.json").read_text())
+    if "state_id" in identity:
+        if not isinstance(identity["state_id"], str) or not identity["state_id"].strip():
+            raise ValueError("Invalid state ID")
+        return identity["state_id"]
     return hashlib.sha256((state / "secrets/flask_secret").read_bytes()).hexdigest()
 
 
@@ -202,21 +216,41 @@ def validate_state(state: Path) -> dict:
         allowed_networks.add("mlops-platform_clients")
     if network not in allowed_networks:
         raise ValueError("Stored client network differs from deployment identity")
+    stored_state = Path(stored.get("PLATFORM_SECRET_DIR", "")).parent
     expected = {
-        "PLATFORM_SECRET_DIR": str(secret_dir),
-        "PLATFORM_RECEIPT_DIR": str(state / "receipts"),
+        "PLATFORM_SECRET_DIR": str(stored_state / "secrets"),
+        "PLATFORM_RECEIPT_DIR": str(stored_state / "receipts"),
         "MLFLOW_PORT": str(ports[0]),
         "PREFECT_PORT": str(ports[1]),
         "MLOPS_NETWORK_NAME": network,
     }
-    if len(lines) != len(expected) or dict(line.split("=", 1) for line in lines) != expected:
+    if not stored_state.is_absolute() or len(lines) != len(expected) or stored != expected:
         raise ValueError("Stored Compose configuration differs from deployment identity")
     if not (state / "receipts").is_dir() or (state / "receipts").is_symlink():
         raise ValueError("Missing or invalid receipt directory")
     return identity
 
 
-def compose(state: Path, *arguments, capture=False):
+@contextmanager
+def project_lock(project: str):
+    if not re.fullmatch(r"mlops-platform(?:-[a-z0-9-]+)?", project):
+        raise ValueError("Compose project must be in the mlops-platform namespace")
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    base = Path(runtime) if runtime else Path.home() / ".local/state"
+    directory = base / "mlops-platform"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.stat()
+    if directory.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("Project lock directory must be private")
+    with (directory / f"{project}.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError(f"Another deployment of {project} is running") from None
+        yield lock.fileno()
+
+
+def compose(state: Path, *arguments, capture=False, pass_fds=()):
     state = state.resolve()
     if not state.is_relative_to(ROOT / ".local"):
         raise ValueError("Invalid state location")
@@ -236,17 +270,23 @@ def compose(state: Path, *arguments, capture=False):
     # Shell variables must not override the selected state's paths, ports or network.
     environment = os.environ.copy()
     for key in [
-        "PLATFORM_SECRET_DIR",
-        "PLATFORM_RECEIPT_DIR",
         "MLFLOW_PORT",
         "PREFECT_PORT",
         "MLOPS_NETWORK_NAME",
         "COMPOSE_PROFILES",
     ]:
         environment.pop(key, None)
+    environment["PLATFORM_SECRET_DIR"] = str(state / "secrets")
+    environment["PLATFORM_RECEIPT_DIR"] = str(state / "receipts")
     environment["PLATFORM_STATE_FINGERPRINT"] = state_fingerprint(state)
     return subprocess.run(
-        command, cwd=ROOT, env=environment, check=True, capture_output=capture, text=True
+        command,
+        cwd=ROOT,
+        env=environment,
+        check=True,
+        capture_output=capture,
+        text=True,
+        pass_fds=pass_fds,
     )
 
 
@@ -419,8 +459,10 @@ def main(argv=None):
         deployment_summary(args.state)
         return
     if args.action == "deploy":
+        project = args.project or "mlops-platform-development"
         if args.state.exists() or args.state.is_symlink():
             identity = validate_state(args.state)
+            project = identity["project"]
             for key in ["project", "mlflow_port", "prefect_port"]:
                 if getattr(args, key) is not None and getattr(args, key) != identity[key]:
                     raise ValueError(
@@ -433,17 +475,22 @@ def main(argv=None):
             capture_output=True,
             text=True,
         )
-        if not args.state.exists():
-            reject_existing_resources(args.project or "mlops-platform-development")
-            initialize(
-                args.state,
-                args.project or "mlops-platform-development",
-                args.mlflow_port if args.mlflow_port is not None else 5501,
-                args.prefect_port if args.prefect_port is not None else 4201,
+        with project_lock(project) as fd:
+            if not args.state.exists():
+                reject_existing_resources(project)
+                initialize(
+                    args.state,
+                    project,
+                    args.mlflow_port if args.mlflow_port is not None else 5501,
+                    args.prefect_port if args.prefect_port is not None else 4201,
+                )
+            elif validate_state(args.state)["project"] != project:
+                raise ValueError("Stored project changed during deployment")
+            verify_resource_ownership(args.state)
+            compose(args.state, "config", "--quiet", pass_fds=(fd,))
+            compose(
+                args.state, "up", "-d", "--build", "--wait", "--wait-timeout", "240", pass_fds=(fd,)
             )
-        verify_resource_ownership(args.state)
-        compose(args.state, "config", "--quiet")
-        compose(args.state, "up", "-d", "--build", "--wait", "--wait-timeout", "240")
         deployment_summary(args.state)
     elif args.action == "logs":
         if args.tail < 1:
@@ -464,7 +511,10 @@ def main(argv=None):
             "status": ["ps"],
         }
         if args.action in {"up", "stop", "down"}:
-            verify_resource_ownership(args.state)
+            with project_lock(validate_state(args.state)["project"]) as fd:
+                verify_resource_ownership(args.state)
+                compose(args.state, *actions[args.action], pass_fds=(fd,))
+            return
         compose(args.state, *actions[args.action])
         if args.action == "status":
             deployment_summary(args.state)

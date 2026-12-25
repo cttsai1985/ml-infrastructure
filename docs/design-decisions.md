@@ -33,6 +33,10 @@ Compose owns container lifecycle, networks and volumes. The small `./infra` inte
 
 The launcher needs no platform Python SDKs. Development, workflow execution and model packaging can use uv independently. Existing recorded identities survive checkout/repository renaming. New deployments must not silently reuse orphaned database volumes with newly generated passwords. Incomplete state must be restored or investigated, not auto-repaired by rotating secrets. New managed containers and volumes carry a non-secret state fingerprint. Startup checks that fingerprint before reusing resources; an older unlabelled deployment requires an adoption plan. Separate state directories cannot claim the same Compose identity.
 
+New state uses a random ownership ID so rotating the Flask signing key leaves resource labels unchanged. After a move, the CLI supplies the current secret and receipt paths to Compose. See [operations](operations.md) for the steps to migrate older state or recreate containers after a move.
+
+`deploy`, `up` and `stop` share a per-project lock across checkouts. The lock lives under `XDG_RUNTIME_DIR` or, if unset, in `~/.local/state/mlops-platform`. Run these commands as the same Unix user with the same runtime directory. Other users on the same Docker host need separate project names.
+
 A dedicated host with Compose, managed state services, or multiple nodes can each satisfy an appropriate service target. Hosting, supervision, failure domains, capacity and recovery obligations select the topology. The current CLI does not turn a checkout into an approved production target.
 
 ## Serving through MLflow
