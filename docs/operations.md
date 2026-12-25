@@ -29,6 +29,27 @@ This still trusts the local OS user and Docker administrators. Basic authenticat
 
 Changing a secret file does not automatically rotate persisted PostgreSQL or MLflow credentials. Rotate the database role/application credential through its supported interface, update the protected runtime file, restart affected clients, and verify both old-credential rejection and new-credential access. Plan this explicitly; `init` will not overwrite live state.
 
+New deployments store a random `state_id` in `identity.json`. Older deployments use the SHA-256 hash of the Flask signing key as their ownership label. If `state_id` is missing, run this once **before replacing the old key**. Adjust the state path for a named deployment. The command checks ownership and saves the current label.
+
+```bash
+python3 - <<'PY'
+import json
+from pathlib import Path
+from scripts.manage import state_fingerprint, verify_resource_ownership
+
+state = Path(".local/development")
+verify_resource_ownership(state)
+path = state / "identity.json"
+identity = json.loads(path.read_text())
+identity["state_id"] = state_fingerprint(state)
+path.write_text(json.dumps(identity))
+PY
+```
+
+## Moving a checkout
+
+Move the checkout with its state directory. Existing containers keep their old bind mounts. From the new checkout, run `./infra stop` followed by `./infra deploy` to recreate them with the current paths. For a named deployment, pass the same `--state` path to both commands. The data volumes stay in place.
+
 ## Backup and restoration
 
 Backups must cover **both metadata and object bytes**, plus a protected copy of the matching runtime secrets. Copying only PostgreSQL loses models; copying only SeaweedFS loses run/model/workflow associations.
@@ -38,7 +59,11 @@ For the portable deployment only, define a Compose helper using its exact state/
 ```bash
 platform_project=mlops-platform-development
 platform_state=.local/development
-dc() { docker compose --project-name "$platform_project" --env-file "$platform_state/compose.env" --file compose.yaml "$@"; }
+dc() {
+    PLATFORM_SECRET_DIR="$PWD/$platform_state/secrets" \
+    PLATFORM_RECEIPT_DIR="$PWD/$platform_state/receipts" \
+    docker compose --project-name "$platform_project" --env-file "$platform_state/compose.env" --file compose.yaml "$@"
+}
 umask 077
 platform_backup="$PWD/.local/backups/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$platform_backup"
