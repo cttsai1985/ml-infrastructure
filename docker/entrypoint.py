@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import shutil
 import sys
 import time
 import urllib.request
@@ -47,25 +48,52 @@ def storage_client():
     )
 
 
+def ensure_bucket(client):
+    from botocore.exceptions import (
+        ClientError,
+        ConnectTimeoutError,
+        EndpointConnectionError,
+        ReadTimeoutError,
+    )
+
+    deadline = time.monotonic() + 60
+    for attempt in range(30):
+        if time.monotonic() >= deadline:
+            break
+        try:
+            try:
+                client.head_bucket(Bucket="mlops-artifacts")
+            except ClientError as error:
+                if error.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
+                    raise
+                client.create_bucket(Bucket="mlops-artifacts")
+            return
+        except ClientError as error:
+            if error.response["ResponseMetadata"]["HTTPStatusCode"] < 500:
+                raise
+        except (EndpointConnectionError, ConnectTimeoutError, ReadTimeoutError):
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or attempt == 29:
+            break
+        time.sleep(min(2, remaining))
+    raise RuntimeError("SeaweedFS is unavailable")
+
+
+def clear_scratch(scratch):
+    """Drop partial uploads left by a killed server."""
+    for path in scratch.iterdir():
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+
+
 def main():
     command = sys.argv[1]
     if command == "mlflow":
-        client = storage_client()
-        from botocore.exceptions import ClientError, EndpointConnectionError
-
-        for attempt in range(30):
-            try:
-                try:
-                    client.head_bucket(Bucket="mlops-artifacts")
-                except ClientError as error:
-                    if error.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
-                        raise
-                    client.create_bucket(Bucket="mlops-artifacts")
-                break
-            except EndpointConnectionError:
-                if attempt == 29:
-                    raise RuntimeError("SeaweedFS is unavailable") from None
-                time.sleep(2)
+        clear_scratch(Path(os.environ["TMPDIR"]))
+        ensure_bucket(storage_client())
         database = "postgresql+psycopg2://mlflow:" + quote(secret("mlflow_db_password"), safe="")
         database += "@postgres:5432/mlflow"
         os.environ.update(

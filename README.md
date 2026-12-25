@@ -49,7 +49,11 @@ This explicit operation checks Docker, creates protected state for a new deploym
 
 Defaults use ports **5501** for MLflow and **4201** for Prefect, avoiding the audited shared services. Credential values are never printed; their files are under `.local/development/secrets/`. The default deployment retains its established Compose and network names. New separately named deployments use scoped client networks; old state retains its stored network. A repository rename does not migrate running resources.
 
-Docker Compose remains the deployment engine. For native diagnostics, supply the recorded identity and state explicitly:
+For a new stack, `init` and `deploy` check both local ports before writing state. If a port is busy, retry with `--mlflow-port` or `--prefect-port`. Both `deploy` and `up` allow 360 seconds for readiness after the build.
+
+The Prefect worker is optional. Use `./infra deploy --worker` or `./infra up --worker` to include it. Use `./infra stop --worker` to stop the whole stack including the worker.
+
+Use native Compose commands only to inspect or stop services. Start services through `./infra` so they receive the state fingerprint. For diagnostics, supply the recorded identity and state explicitly:
 
 ```bash
 docker compose --project-name mlops-platform-development \

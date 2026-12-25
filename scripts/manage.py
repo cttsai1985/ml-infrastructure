@@ -8,6 +8,8 @@ import json
 import os
 import re
 import secrets
+import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -16,6 +18,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+WAIT_SECONDS = 360
+START = ("up", "-d", "--build", "--wait", "--wait-timeout", str(WAIT_SECONDS))
+QUERY_TIMEOUT = 30
 
 
 def secure_write(path: Path, content: str) -> None:
@@ -39,8 +44,21 @@ def initialize(state: Path, project: str, mlflow_port: int, prefect_port: int) -
         or mlflow_port == prefect_port
     ):
         raise ValueError("Ports must be distinct unprivileged TCP ports")
-    reject_duplicate_identity(state, project)
+    network = (
+        project + "_clients"
+        if project != "mlops-platform-development"
+        else "mlops-platform_clients"
+    )
+    reject_duplicate_identity(state, project, network)
     state.mkdir(parents=True, mode=0o700)
+    try:
+        write_state(state, project, mlflow_port, prefect_port, network)
+    except BaseException:
+        shutil.rmtree(state)
+        raise
+
+
+def write_state(state: Path, project: str, mlflow_port: int, prefect_port: int, network: str):
     secret_dir = state / "secrets"
     secret_dir.mkdir(mode=0o700)
     (state / "receipts").mkdir(mode=0o700)
@@ -70,11 +88,6 @@ def initialize(state: Path, project: str, mlflow_port: int, prefect_port: int) -
         ]
     }
     secure_write(secret_dir / "seaweed_s3_config.json", json.dumps(storage))
-    network = (
-        project + "_clients"
-        if project != "mlops-platform-development"
-        else "mlops-platform_clients"
-    )
     secure_write(
         state / "compose.env",
         f"PLATFORM_SECRET_DIR={secret_dir}\n"
@@ -95,16 +108,33 @@ def initialize(state: Path, project: str, mlflow_port: int, prefect_port: int) -
     )
 
 
-def reject_duplicate_identity(state: Path, project: str) -> None:
-    for path in (ROOT / ".local").glob("**/identity.json"):
-        if path.parent.resolve() == state.resolve():
+def reject_duplicate_identity(state: Path, project: str, network: str | None = None) -> None:
+    base = ROOT / ".local"
+
+    def walk_error(error):
+        if not isinstance(error, FileNotFoundError) or Path(error.filename) != base:
+            raise error
+
+    for directory, dirs, files in base.walk(on_error=walk_error):
+        if directory == base and "backups" in dirs:
+            dirs.remove("backups")
+        if directory == state.resolve() or "identity.json" not in files:
             continue
+        path = directory / "identity.json"
         try:
             identity = json.loads(path.read_text())
-        except (ValueError, OSError):
+        except OSError as error:
+            raise ValueError(f"Cannot read {path}: {error}") from error
+        except ValueError:
             continue
         if identity.get("project") == project:
-            raise ValueError("Another state directory already owns this Compose project")
+            raise ValueError(
+                f"Another state directory already owns this Compose project: {directory}"
+            )
+        if network and "compose.env" in files:
+            lines = (directory / "compose.env").read_text().splitlines()
+            if f"MLOPS_NETWORK_NAME={network}" in lines:
+                raise ValueError(f"Client network {network} already used by {directory}")
 
 
 def state_fingerprint(state: Path) -> str:
@@ -129,6 +159,7 @@ def discovered_resources(project: str) -> dict[str, set[str]]:
                 "{{.ID}}" if kind == "container" else "{{.Name}}",
             ],
             check=True,
+            timeout=QUERY_TIMEOUT,
             capture_output=True,
             text=True,
         )
@@ -137,11 +168,13 @@ def discovered_resources(project: str) -> dict[str, set[str]]:
     result = subprocess.run(
         ["docker", "volume", "ls", "--format", "{{.Name}}"],
         check=True,
+        timeout=QUERY_TIMEOUT,
         capture_output=True,
         text=True,
     )
     resources["volume"].update(
-        set(result.stdout.splitlines()) & {project + "_postgres_data", project + "_seaweed_data"}
+        set(result.stdout.splitlines())
+        & {project + name for name in ("_postgres_data", "_seaweed_data", "_mlflow_scratch")}
     )
     return resources
 
@@ -162,6 +195,7 @@ def verify_resource_ownership(state: Path) -> None:
                     "{{json .Config.Labels}}" if kind == "container" else "{{json .Labels}}",
                 ],
                 check=True,
+                timeout=QUERY_TIMEOUT,
                 capture_output=True,
                 text=True,
             )
@@ -180,7 +214,17 @@ def validate_state(state: Path) -> dict:
         raise ValueError("Invalid state location")
     if state.stat().st_mode & 0o077:
         raise ValueError("State directory must be private")
-    identity = json.loads((state / "identity.json").read_text())
+
+    def read_file(name):
+        path = state / name
+        if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077:
+            raise ValueError(f"Missing or insecure state file: {name}")
+        content = path.read_text()
+        if not content.strip():
+            raise ValueError(f"Empty state file: {name}")
+        return content
+
+    identity = json.loads(read_file("identity.json"))
     if not re.fullmatch(r"mlops-platform(?:-[a-z0-9-]+)?", identity["project"]):
         raise ValueError("Refusing to operate another Compose project")
     ports = [identity["mlflow_port"], identity["prefect_port"]]
@@ -190,7 +234,7 @@ def validate_state(state: Path) -> dict:
     ):
         raise ValueError("Invalid stored service ports")
     secret_dir = state / "secrets"
-    if secret_dir.is_symlink() or secret_dir.stat().st_mode & 0o077:
+    if secret_dir.is_symlink() or not secret_dir.is_dir() or secret_dir.stat().st_mode & 0o077:
         raise ValueError("Secret directory must be private and not a symlink")
     names = [
         "postgres_password",
@@ -201,14 +245,10 @@ def validate_state(state: Path) -> dict:
         "prefect_auth_string",
         "seaweed_s3_config.json",
     ]
-    for name in ["identity.json", "compose.env", *["secrets/" + name for name in names]]:
-        path = state / name
-        if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077:
-            raise ValueError(f"Missing or insecure state file: {name}")
-        if not path.read_text().strip():
-            raise ValueError(f"Empty state file: {name}")
+    for name in names:
+        read_file("secrets/" + name)
     # Retain the network recorded by old deployments; new named stacks are scoped.
-    lines = (state / "compose.env").read_text().splitlines()
+    lines = read_file("compose.env").splitlines()
     stored = dict(line.split("=", 1) for line in lines)
     network = stored.get("MLOPS_NETWORK_NAME")
     allowed_networks = {identity["project"] + "_clients"}
@@ -250,7 +290,7 @@ def project_lock(project: str):
         yield lock.fileno()
 
 
-def compose(state: Path, *arguments, capture=False, pass_fds=()):
+def compose(state: Path, *arguments, capture=False, pass_fds=(), timeout=None):
     state = state.resolve()
     if not state.is_relative_to(ROOT / ".local"):
         raise ValueError("Invalid state location")
@@ -284,6 +324,7 @@ def compose(state: Path, *arguments, capture=False, pass_fds=()):
         cwd=ROOT,
         env=environment,
         check=True,
+        timeout=timeout,
         capture_output=capture,
         text=True,
         pass_fds=pass_fds,
@@ -297,12 +338,27 @@ def free_port():
 
 
 def smoke() -> Path:
+    def terminate(signum, frame):
+        raise SystemExit(128 + signum)
+
+    handlers = {}
+    try:
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            handlers[sig] = signal.signal(sig, terminate)
+        return run_smoke()
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+
+
+def run_smoke() -> Path:
     project = "mlops-platform-smoke-" + uuid.uuid4().hex[:12]
     state = ROOT / ".local" / project
     ports = [free_port(), free_port()]
     while ports[0] == ports[1]:
         ports[1] = free_port()
     initialize(state, project, *ports)
+    failed = True
     try:
         main(["deploy", "--state", str(state)])
         compose(state, "run", "--rm", "client", "smoke")
@@ -333,15 +389,30 @@ def smoke() -> Path:
             receipt["object_key"],
             receipt["artifact_sha256"],
         )
+        failed = False
     except Exception:
-        result = compose(state, "logs", "--no-color", "--tail", "60", capture=True)
-        secure_write(state / "failure.log", result.stdout)
+        try:
+            result = compose(
+                state, "logs", "--no-color", "--tail", "60", capture=True, timeout=QUERY_TIMEOUT
+            )
+            secure_write(state / "failure.log", result.stdout)
+        except Exception as error:
+            print(f"Cannot capture logs for {project}: {error}", file=sys.stderr)
         raise
     finally:
         # No shared project name, external volume, or general prune command is accepted.
         if not project.startswith("mlops-platform-smoke-"):
             raise RuntimeError("Refusing non-smoke volume removal")
-        compose(state, "down", "--volumes", "--remove-orphans")
+        try:
+            compose(state, "down", "--volumes", "--remove-orphans")
+        except Exception as error:
+            print(
+                f"Cleanup failed for {project}: {error}\n"
+                f"Run docker compose -p {project} down --volumes",
+                file=sys.stderr,
+            )
+            if not failed:
+                raise
     receipt_path = state / "receipts" / "smoke.json"
     print(f"Verified isolated integration; receipt: {receipt_path}")
     return receipt_path
@@ -367,6 +438,7 @@ def reject_existing_resources(project: str) -> None:
             "{{.Name}}",
         ],
         check=True,
+        timeout=QUERY_TIMEOUT,
         capture_output=True,
         text=True,
     )
@@ -385,6 +457,30 @@ def deployment_summary(state: Path) -> None:
         f"MLflow username: platform; password file: {state.resolve() / 'secrets/mlflow_password'}"
     )
     print(f"Prefect authentication file: {state.resolve() / 'secrets/prefect_auth_string'}")
+
+
+def initialize_requested(args, project):
+    reject_existing_resources(project)
+    mlflow = args.mlflow_port if args.mlflow_port is not None else 5501
+    prefect = args.prefect_port if args.prefect_port is not None else 4201
+    for flag, port in [("--mlflow-port", mlflow), ("--prefect-port", prefect)]:
+        if 1024 <= port <= 65535:
+            with socket.socket() as listener:
+                try:
+                    listener.bind(("127.0.0.1", port))
+                except OSError as error:
+                    raise ValueError(f"Cannot bind {flag} {port}: {error}") from error
+    initialize(args.state, project, mlflow, prefect)
+
+
+def requested_identity(args):
+    identity = validate_state(args.state)
+    for key in ["project", "mlflow_port", "prefect_port"]:
+        if getattr(args, key) is not None and getattr(args, key) != identity[key]:
+            raise ValueError(
+                f"Requested {key} differs from existing state; use its recorded identity"
+            )
+    return identity
 
 
 def main(argv=None):
@@ -431,6 +527,8 @@ def main(argv=None):
             command.add_argument(
                 "--prefect-port", type=int, help="Prefect port for NEW state (default: 4201)"
             )
+        if action in {"deploy", "stop"}:
+            command.add_argument("--worker", action="store_true", help="Include the Prefect worker")
         if action == "logs":
             command.add_argument(
                 "service", nargs="?", choices=["postgres", "seaweed", "mlflow", "prefect", "worker"]
@@ -442,55 +540,48 @@ def main(argv=None):
         "up", help="Start existing state without initialization (compatibility)"
     )
     command.add_argument("--state", type=Path, default=ROOT / ".local" / "development")
+    command.add_argument("--worker", action="store_true", help="Include the Prefect worker")
     args = parser.parse_args(argv)
+    profile = ["--profile", "worker"] if getattr(args, "worker", False) else []
     if args.action in {"verify", "smoke"}:
         smoke()
         return
     if not args.state.is_absolute():
         args.state = ROOT / args.state
     if args.action == "init":
-        reject_existing_resources(args.project or "mlops-platform-development")
-        initialize(
-            args.state,
-            args.project or "mlops-platform-development",
-            args.mlflow_port if args.mlflow_port is not None else 5501,
-            args.prefect_port if args.prefect_port is not None else 4201,
-        )
+        project = args.project or "mlops-platform-development"
+        with project_lock(project):
+            initialize_requested(args, project)
         deployment_summary(args.state)
         return
     if args.action == "deploy":
         project = args.project or "mlops-platform-development"
         if args.state.exists() or args.state.is_symlink():
-            identity = validate_state(args.state)
-            project = identity["project"]
-            for key in ["project", "mlflow_port", "prefect_port"]:
-                if getattr(args, key) is not None and getattr(args, key) != identity[key]:
-                    raise ValueError(
-                        f"Requested {key} differs from existing state; use its recorded identity"
-                    )
-        subprocess.run(["docker", "compose", "version"], check=True, capture_output=True, text=True)
+            project = requested_identity(args)["project"]
+        subprocess.run(
+            ["docker", "compose", "version"],
+            check=True,
+            timeout=QUERY_TIMEOUT,
+            capture_output=True,
+            text=True,
+        )
         subprocess.run(
             ["docker", "info", "--format", "{{.ServerVersion}}"],
             check=True,
+            timeout=QUERY_TIMEOUT,
             capture_output=True,
             text=True,
         )
         with project_lock(project) as fd:
             if not args.state.exists():
-                reject_existing_resources(project)
-                initialize(
-                    args.state,
-                    project,
-                    args.mlflow_port if args.mlflow_port is not None else 5501,
-                    args.prefect_port if args.prefect_port is not None else 4201,
-                )
-            elif validate_state(args.state)["project"] != project:
+                initialize_requested(args, project)
+            elif requested_identity(args)["project"] != project:
                 raise ValueError("Stored project changed during deployment")
             verify_resource_ownership(args.state)
-            compose(args.state, "config", "--quiet", pass_fds=(fd,))
             compose(
-                args.state, "up", "-d", "--build", "--wait", "--wait-timeout", "240", pass_fds=(fd,)
+                args.state, *profile, "config", "--quiet", pass_fds=(fd,), timeout=QUERY_TIMEOUT
             )
+            compose(args.state, *profile, *START, pass_fds=(fd,))
         deployment_summary(args.state)
     elif args.action == "logs":
         if args.tail < 1:
@@ -500,12 +591,12 @@ def main(argv=None):
             arguments.append("--follow")
         if args.service:
             arguments.append(args.service)
-        compose(args.state, *arguments)
+        compose(args.state, *arguments, timeout=None if args.follow else QUERY_TIMEOUT)
     else:
         actions = {
             "config": ["config", "--quiet"],
             "check": ["config", "--quiet"],
-            "up": ["up", "-d", "--build", "--wait"],
+            "up": START,
             "down": ["down"],
             "stop": ["down"],
             "status": ["ps"],
@@ -513,9 +604,9 @@ def main(argv=None):
         if args.action in {"up", "stop", "down"}:
             with project_lock(validate_state(args.state)["project"]) as fd:
                 verify_resource_ownership(args.state)
-                compose(args.state, *actions[args.action], pass_fds=(fd,))
+                compose(args.state, *profile, *actions[args.action], pass_fds=(fd,))
             return
-        compose(args.state, *actions[args.action])
+        compose(args.state, *actions[args.action], timeout=QUERY_TIMEOUT)
         if args.action == "status":
             deployment_summary(args.state)
 
@@ -523,6 +614,6 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, KeyError, RuntimeError, subprocess.CalledProcessError) as error:
+    except (ValueError, OSError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"Infrastructure operation failed: {error}", file=sys.stderr)
         raise SystemExit(1) from None

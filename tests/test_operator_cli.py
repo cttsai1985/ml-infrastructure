@@ -56,7 +56,7 @@ def test_repeated_deploy_preserves_credentials_and_selected_identity(manager, mo
         assert kw["env"]["PLATFORM_SECRET_DIR"] == str(state / "secrets")
         assert kw["env"]["PLATFORM_RECEIPT_DIR"] == str(state / "receipts")
         assert all(key not in kw["env"] for key in ["MLOPS_NETWORK_NAME", "COMPOSE_PROFILES"])
-    assert compose_calls[1][0][-6:] == ["up", "-d", "--build", "--wait", "--wait-timeout", "240"]
+    assert compose_calls[1][0][-6:] == ["up", "-d", "--build", "--wait", "--wait-timeout", "360"]
     output = capsys.readouterr().out
     assert "http://127.0.0.1:5501" in output
     assert (state / "secrets/mlflow_password").read_text() not in output
@@ -324,3 +324,272 @@ def test_null_state_id_cannot_claim_unlabelled_volume(manager, monkeypatch):
     monkeypatch.setattr(manager.subprocess, "run", run)
     with pytest.raises(ValueError, match="Invalid state ID"):
         manager.verify_resource_ownership(state)
+
+
+@pytest.fixture
+def docker_calls(manager, monkeypatch):
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(manager.subprocess, "run", run)
+    return calls
+
+
+@pytest.mark.parametrize("action", ["deploy", "up", "stop"])
+def test_worker_profile(manager, docker_calls, action):
+    state = manager.ROOT / ".local/development"
+    manager.initialize(state, "mlops-platform-development", 5501, 4201)
+    manager.main([action])
+    assert "--profile" not in docker_calls[-1][0]
+    manager.main([action, "--worker"])
+    argv, options = docker_calls[-1]
+    index = argv.index("--profile")
+    assert argv[index : index + 3] == ["--profile", "worker", "down" if action == "stop" else "up"]
+    assert options["env"]["PLATFORM_STATE_FINGERPRINT"] == manager.state_fingerprint(state)
+
+
+def test_network_collision(manager):
+    base = manager.ROOT / ".local"
+    manager.initialize(base / "development", "mlops-platform-development", 5501, 4201)
+    with pytest.raises(ValueError, match="network"):
+        manager.initialize(base / "second", "mlops-platform", 5502, 4202)
+    assert not (base / "second").exists()
+    manager.initialize(base / "second", "mlops-platform-alpha", 5502, 4202)
+
+
+def test_backup_and_duplicate(manager, docker_calls):
+    import shutil
+
+    base = manager.ROOT / ".local"
+    state = base / "development"
+    manager.initialize(state, "mlops-platform-development", 5501, 4201)
+    shutil.copytree(state, base / "backups/x")
+    manager.main(["stop"])
+    assert docker_calls[-1][0][-1] == "down"
+    shutil.copytree(state, base / "other/x")
+    with pytest.raises(ValueError, match="other/x"):
+        manager.main(["stop"])
+
+
+def test_init_during_init(manager, monkeypatch, docker_calls):
+    from unittest.mock import MagicMock
+
+    monkeypatch.setattr(manager.socket, "socket", MagicMock())
+    write = manager.secure_write
+
+    def interleave(path, content):
+        if path.name == "identity.json" and path.parent.name == "a":
+            with pytest.raises(ValueError, match="running"):
+                manager.main(["init", "--state", ".local/b"])
+        write(path, content)
+
+    monkeypatch.setattr(manager, "secure_write", interleave)
+    manager.main(["init", "--state", ".local/a"])
+    assert not (manager.ROOT / ".local/b").exists()
+
+
+@pytest.mark.parametrize("action, flag", [("deploy", "--mlflow-port"), ("init", "--prefect-port")])
+def test_busy_port(manager, docker_calls, action, flag):
+    with manager.socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        with pytest.raises(ValueError, match=flag):
+            manager.main([action, flag, str(listener.getsockname()[1])])
+    assert not (manager.ROOT / ".local/development").exists()
+
+
+def test_interrupted_init(manager, monkeypatch):
+    state = manager.ROOT / ".local/development"
+    write = manager.secure_write
+    count = 0
+
+    def interrupt(path, content):
+        nonlocal count
+        count += 1
+        if count == 4:
+            raise KeyboardInterrupt
+        write(path, content)
+
+    monkeypatch.setattr(manager, "secure_write", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        manager.initialize(state, "mlops-platform-development", 5501, 4201)
+    assert not state.exists()
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_missing_identity(manager, empty):
+    state = manager.ROOT / ".local/development"
+    if empty:
+        state.mkdir(mode=0o700, parents=True)
+    else:
+        manager.initialize(state, "mlops-platform-development", 5501, 4201)
+        (state / "identity.json").unlink()
+    with pytest.raises(ValueError, match="Missing or insecure state file: identity.json"):
+        manager.main(["deploy"])
+
+
+def test_preflight_port_change(manager, monkeypatch):
+    def run(argv, **kwargs):
+        assert "up" not in argv
+        if argv[1] == "info":
+            manager.initialize(
+                manager.ROOT / ".local/development", "mlops-platform-development", 5502, 4201
+            )
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(manager.subprocess, "run", run)
+    with pytest.raises(ValueError, match="differs"):
+        manager.main(["deploy", "--mlflow-port", "5501"])
+
+
+def test_unreadable_peer(manager, monkeypatch):
+    base = manager.ROOT / ".local"
+    manager.initialize(base / "a", "mlops-platform-example", 5501, 4201)
+    read = Path.read_text
+
+    def unreadable(path):
+        if path == base / "a/identity.json":
+            raise OSError("unreadable")
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_text", unreadable)
+    with pytest.raises((ValueError, OSError), match="a/identity.json"):
+        manager.initialize(base / "b", "mlops-platform-example", 5501, 4201)
+    assert not (base / "b").exists()
+
+
+def test_query_timeouts(manager, docker_calls):
+    manager.initialize(
+        manager.ROOT / ".local/development", "mlops-platform-development", 5501, 4201
+    )
+    manager.main(["up"])
+    assert docker_calls[-1][0][-3:] == ["--wait", "--wait-timeout", "360"]
+    manager.main(["deploy"])
+    manager.main(["logs", "--follow"])
+    for argv, options in docker_calls:
+        if "--build" in argv or "--follow" in argv:
+            assert options.get("timeout") is None
+        else:
+            assert options["timeout"] == 30
+
+
+def test_timeout_error(monkeypatch, capsys):
+    import runpy
+    import sys
+
+    def timeout(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, 30)
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    monkeypatch.setattr(sys, "argv", ["infra", "deploy", "--state", "tests/nonexistent"])
+    with pytest.raises(SystemExit) as error:
+        runpy.run_path(str(ROOT / "scripts/manage.py"), run_name="__main__")
+    assert error.value.code == 1
+    message = capsys.readouterr().err
+    assert "timed out" in message and len(message.splitlines()) == 1
+
+
+@pytest.mark.parametrize("fault", ["deploy", "logs", "missing", "down", "SIGTERM", "SIGHUP"])
+def test_smoke_teardown(manager, monkeypatch, capsys, fault):
+    import signal
+
+    monkeypatch.setattr(manager, "free_port", iter([5501, 4201]).__next__)
+    calls = []
+
+    def run(argv, **kwargs):
+        if "up" in argv:
+            if fault == "missing":
+                Path(argv[argv.index("--env-file") + 1]).unlink()
+            if fault.startswith("SIG"):
+                signal.raise_signal(getattr(signal, fault))
+            raise RuntimeError("deploy failed")
+        if "logs" in argv and fault == "logs":
+            raise subprocess.TimeoutExpired(argv, 30)
+        if "down" in argv:
+            calls.append(argv)
+            if fault == "down":
+                raise RuntimeError("down failed")
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(manager.subprocess, "run", run)
+    if fault.startswith("SIG"):
+        sig = getattr(signal, fault)
+        previous = signal.signal(sig, signal.SIG_IGN)
+        try:
+            with pytest.raises(SystemExit):
+                manager.smoke()
+            assert signal.getsignal(sig) == signal.SIG_IGN
+        finally:
+            signal.signal(sig, previous)
+    else:
+        with pytest.raises(RuntimeError, match="deploy failed"):
+            manager.smoke()
+    (state,) = (manager.ROOT / ".local").iterdir()
+    if fault in {"missing", "down"}:
+        assert f"docker compose -p {state.name} down --volumes" in capsys.readouterr().err
+    if fault != "missing":
+        (argv,) = calls
+        assert argv[argv.index("--project-name") + 1] == state.name
+        assert argv[-3:] == ["down", "--volumes", "--remove-orphans"]
+
+
+@pytest.mark.parametrize("status", [503, 403, "permanent", "timeouts"])
+def test_bucket_startup(monkeypatch, status):
+    from unittest.mock import Mock
+
+    from botocore.exceptions import ClientError, ConnectTimeoutError, ReadTimeoutError
+
+    spec = importlib.util.spec_from_file_location("entrypoint", ROOT / "docker/entrypoint.py")
+    entry = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(entry)
+    client = Mock()
+    monkeypatch.setattr(
+        entry,
+        "time",
+        SimpleNamespace(sleep=lambda seconds: None, monotonic=iter(range(0, 1000, 10)).__next__),
+    )
+
+    def error(code):
+        return ClientError({"ResponseMetadata": {"HTTPStatusCode": code}}, "HeadBucket")
+
+    if status == 403:
+        client.head_bucket.side_effect = error(403)
+        with pytest.raises(ClientError):
+            entry.ensure_bucket(client)
+        assert client.head_bucket.call_count == 1
+    elif status == "permanent":
+        client.head_bucket.side_effect = error(503)
+        with pytest.raises(RuntimeError, match="SeaweedFS is unavailable"):
+            entry.ensure_bucket(client)
+        assert 1 < client.head_bucket.call_count <= 6
+    else:
+        failures = (
+            [error(503), error(503)]
+            if status == 503
+            else [ConnectTimeoutError(endpoint_url="s3"), ReadTimeoutError(endpoint_url="s3")]
+        )
+        client.head_bucket.side_effect = [*failures, error(404)]
+        entry.ensure_bucket(client)
+        client.create_bucket.assert_called_once_with(Bucket="mlops-artifacts")
+
+
+@pytest.mark.parametrize("action, flag", [("deploy", "--mlflow-port"), ("init", "--prefect-port")])
+def test_port_retry(manager, docker_calls, monkeypatch, action, flag):
+    from unittest.mock import MagicMock
+
+    listener = MagicMock()
+    monkeypatch.setattr(manager.socket, "socket", lambda: listener)
+
+    def bind(address):
+        if address == ("127.0.0.1", 5555):
+            raise OSError("Address already in use")
+
+    listener.__enter__.return_value.bind.side_effect = bind
+    with pytest.raises(ValueError, match=flag):
+        manager.main([action, flag, "5555"])
+    assert not (manager.ROOT / ".local/development").exists()
+    manager.main([action, flag, "5556"])
+    assert (manager.ROOT / ".local/development/identity.json").exists()

@@ -3,7 +3,14 @@ name: mlops-platform
 x-ownership: &ownership
   io.applied-ml.state: ${PLATFORM_STATE_FINGERPRINT:-unassigned}
 
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "3"
+
 x-runtime: &runtime
+  logging: *logging
   labels: *ownership
   image: ml-infrastructure/runtime:0.2.0-canary.1
   build:
@@ -31,6 +38,7 @@ x-runtime: &runtime
 services:
   postgres:
     labels: *ownership
+    logging: *logging
     image: postgres:17.11-bookworm@sha256:665dc7b37ac52a17e298511414c21d23ffa4e6a6ef6225b3e5d59c7afb35e994
     entrypoint: [/bin/sh, /opt/platform/postgres-entrypoint.sh]
     command: [postgres]
@@ -46,16 +54,23 @@ services:
     networks: [backend]
     cpus: 0.5
     mem_limit: 512m
+    memswap_limit: 512m
     pids_limit: 128
     restart: unless-stopped
     healthcheck:
-      test: [CMD, pg_isready, -U, platform, -d, platform]
+      test:
+        - CMD-SHELL
+        - >-
+          PGPASSWORD="$$(cat /run/secrets/postgres_password)"
+          psql -h 127.0.0.1 -U platform -d platform -Atc
+          "SELECT count(*) FROM pg_database WHERE datname IN ('mlflow','prefect')" | grep -qx 2
       interval: 3s
       timeout: 3s
       retries: 40
 
   seaweed:
     labels: *ownership
+    logging: *logging
     image: chrislusf/seaweedfs:4.52@sha256:57877e32bb90073b37dc109b438ba66e84fd5ed9ced5f5c04f56444ef243ce59
     user: "0:0"
     entrypoint: [/usr/bin/weed]
@@ -71,13 +86,19 @@ services:
     networks: [backend]
     cpus: 0.5
     mem_limit: 768m
+    memswap_limit: 768m
     pids_limit: 128
     cap_drop: [ALL]
     cap_add: [DAC_OVERRIDE]
     security_opt: [no-new-privileges:true]
     restart: unless-stopped
     healthcheck:
-      test: [CMD, curl, --silent, --show-error, --max-time, "2", --output, /dev/null, "http://127.0.0.1:8333/"]
+      test:
+        - CMD-SHELL
+        - >-
+          code=$$(curl --silent --show-error --max-time 2 --output /dev/null
+          --write-out '%{http_code}' http://127.0.0.1:8333/) || exit 1;
+          case "$$code" in 000|5??) exit 1;; esac
       interval: 3s
       timeout: 3s
       retries: 40
@@ -88,6 +109,9 @@ services:
     environment:
       <<: *environment
       MLFLOW_S3_ENDPOINT_URL: http://seaweed:8333
+      # The artifact proxy buffers whole files, so /tmp would cap artifacts at 512 MiB.
+      TMPDIR: /scratch
+    volumes: ["mlflow_scratch:/scratch"]
     secrets: [mlflow_db_password, mlflow_password, flask_secret, seaweed_s3_config]
     ports: ["127.0.0.1:${MLFLOW_PORT:-5501}:5000"]
     networks: [backend, clients]
@@ -96,6 +120,7 @@ services:
       seaweed: {condition: service_healthy}
     cpus: 1.0
     mem_limit: 1536m
+    memswap_limit: 1536m
     restart: unless-stopped
     healthcheck:
       test: [CMD, python, docker/entrypoint.py, health, mlflow]
@@ -118,6 +143,7 @@ services:
       postgres: {condition: service_healthy}
     cpus: 1.0
     mem_limit: 1536m
+    memswap_limit: 1536m
     restart: unless-stopped
     healthcheck:
       test: [CMD, python, docker/entrypoint.py, health, prefect]
@@ -137,6 +163,7 @@ services:
       mlflow: {condition: service_healthy}
     cpus: 0.5
     mem_limit: 768m
+    memswap_limit: 768m
     restart: unless-stopped
 
   client:
@@ -152,6 +179,7 @@ services:
       mlflow: {condition: service_healthy}
     cpus: 0.5
     mem_limit: 768m
+    memswap_limit: 768m
 
 secrets:
   postgres_password: {file: "${PLATFORM_SECRET_DIR:?Initialize platform state}/postgres_password"}
@@ -166,6 +194,8 @@ volumes:
   postgres_data:
     labels: *ownership
   seaweed_data:
+    labels: *ownership
+  mlflow_scratch:
     labels: *ownership
 
 networks:
